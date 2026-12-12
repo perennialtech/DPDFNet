@@ -63,8 +63,9 @@ QT_QPA_PLATFORM=offscreen uv run --no-project python -m pytest tests/test_real_t
 ```
 
 This exercises the 48 kHz, 480-sample callbacks, with and without the helper
-thread, using a mock audio device and no GUI event loop. It does not test a
-physical device's driver, playback quality, or hardware latency.
+thread, using a mock audio device and the Qt event loop to render both
+spectrograms. It does not test a physical device's driver, playback quality,
+or hardware latency.
 
 ## Releasing
 
