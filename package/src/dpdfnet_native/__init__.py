@@ -21,4 +21,4 @@ def __getattr__(name: str):
         from .stream import StreamEnhancer
 
         return StreamEnhancer
-    raise AttributeError(f"module 'dpdfnet' has no attribute '{name}'")
+    raise AttributeError(f"module 'dpdfnet_native' has no attribute '{name}'")

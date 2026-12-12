@@ -765,11 +765,6 @@ def test_cli_enhance_single_file(tmp_path, monkeypatch, capsys) -> None:
     sf.write(str(in_path), np.zeros(160, dtype=np.float32), 16000)
 
     monkeypatch.setattr(api, "enhance_file", lambda *_a, **_kw: out_path)
-    # Also patch _run_enhance's import of enhance_file
-    import dpdfnet_native.cli as cli_mod
-    monkeypatch.setattr(cli_mod, "_run_enhance",
-                        lambda _args: (print(f"Wrote enhanced audio: {out_path}") or 0))
-
     exit_code = cli.main(["enhance", str(in_path), str(out_path)])
     assert exit_code == 0
     output = capsys.readouterr().out

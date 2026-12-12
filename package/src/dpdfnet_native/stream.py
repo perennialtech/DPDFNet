@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Optional
-
 import numpy as np
 
 from . import native_backend
@@ -44,15 +42,15 @@ class StreamEnhancer:
         cfg = make_stft_config(self._win_len)
         self._hop_size: int = cfg.hop_size
         self._window: np.ndarray = cfg.window
-        self._freq_bins: int = self._win_len // 2 + 1
         self._windowed = np.empty(self._win_len, dtype=np.float32)
-        self._time_frame = np.empty(self._win_len, dtype=np.float32)
+        self._in_buf = np.empty_like(self._windowed)
+        self._overlap = np.empty(self._hop_size, dtype=np.float32)
+        self._spectrum = self._runner.spec.view(np.complex64).reshape(-1)
 
         # Pay lazy kernel/allocation costs before the audio callback. Warmup
         # must not advance the state of the user's stream.
         self._runner.run()
 
-        self._input_sr: Optional[int] = None
         self.reset()
 
     @property
@@ -80,15 +78,14 @@ class StreamEnhancer:
         streams.
         """
         self._runner.reset()
-        self._in_buf: np.ndarray = np.zeros(self._win_len, dtype=np.float32)
         self._in_len = 0
-        self._out_buf: np.ndarray = np.zeros(self._win_len, dtype=np.float32)
+        self._overlap.fill(0)
         self._input_sr = None
 
     def process(
         self,
         chunk: np.ndarray,
-        sample_rate: Optional[int] = None,
+        sample_rate: int | None = None,
     ) -> np.ndarray:
         """Enhance a chunk of audio, returning enhanced samples.
 
@@ -109,7 +106,7 @@ class StreamEnhancer:
             Enhanced float32 mono samples at *sample_rate* (or model SR if
             *sample_rate* was ``None``).  May have length 0.
         """
-        chunk = to_mono(np.asarray(chunk, dtype=np.float32))
+        chunk = to_mono(chunk)
         if chunk.size == 0:
             return np.zeros(0, dtype=np.float32)
 
@@ -123,58 +120,36 @@ class StreamEnhancer:
                 "process() calls.  Call reset() before processing a new stream."
             )
 
-        chunk_model = ensure_sample_rate(chunk, sr_in, self._model_sr)
-        enhanced_model_sr = self._process_model_chunk(chunk_model)
-        if sr_in != self._model_sr and enhanced_model_sr.size:
-            return ensure_sample_rate(enhanced_model_sr, self._model_sr, sr_in)
-        return enhanced_model_sr
+        if sr_in != self._model_sr:
+            chunk = ensure_sample_rate(chunk, sr_in, self._model_sr)
+        hop = self._hop_size
+        frames = max(0, (self._in_len + chunk.size - self._win_len) // hop + 1)
+        output = np.empty(frames * hop, dtype=np.float32)
+        for start in range(0, output.size, hop):
+            needed = self._win_len - self._in_len
+            self._in_buf[self._in_len :] = chunk[:needed]
+            chunk = chunk[needed:]
+            self._frame(output[start : start + hop])
+            self._in_buf[:hop] = self._in_buf[hop:]
+            self._in_len = hop
 
-    def _process_model_chunk(self, chunk: np.ndarray) -> np.ndarray:
-        frames = max(
-            0, (self._in_len + chunk.size - self._win_len) // self._hop_size + 1
-        )
-        output = np.empty(frames * self._hop_size, dtype=np.float32)
-        consumed = 0
-        written = 0
-        while consumed < chunk.size:
-            count = min(self._win_len - self._in_len, chunk.size - consumed)
-            self._in_buf[self._in_len : self._in_len + count] = chunk[
-                consumed : consumed + count
-            ]
-            consumed += count
-            self._in_len += count
-            if self._in_len < self._win_len:
-                break
-            # --- Analysis STFT (causal / center=False) ---
-            np.multiply(self._in_buf, self._window, out=self._windowed)
-            spec_complex = np.fft.rfft(self._windowed, n=self._win_len)
-            self._runner.spec[0, 0, :, 0] = spec_complex.real
-            self._runner.spec[0, 0, :, 1] = spec_complex.imag
-
-            # --- Stateful model inference ---
-            spec_e_t = self._runner.run()
-
-            # --- Per-frame ISTFT + overlap-add ---
-            complex_frame = spec_e_t.view(np.complex64).reshape(self._freq_bins)
-            time_frame = np.fft.irfft(complex_frame, n=self._win_len)
-            np.multiply(
-                time_frame, self._window, out=self._time_frame, casting="unsafe"
-            )
-            self._out_buf += self._time_frame
-
-            # The Vorbis window satisfies COLA at 50% overlap:
-            #   w[n]^2 + w[n+hop]^2 == 1  for all n
-            # so the first hop_size samples are fully committed after each frame.
-            output[written : written + self._hop_size] = self._out_buf[: self._hop_size]
-            written += self._hop_size
-            self._out_buf[: self._win_len - self._hop_size] = self._out_buf[
-                self._hop_size :
-            ]
-            self._out_buf[self._win_len - self._hop_size :] = 0.0
-
-            self._in_len = self._win_len - self._hop_size
-            self._in_buf[: self._in_len] = self._in_buf[self._hop_size :]
+        self._in_buf[self._in_len : self._in_len + chunk.size] = chunk
+        self._in_len += chunk.size
+        if sr_in != self._model_sr and output.size:
+            return ensure_sample_rate(output, self._model_sr, sr_in)
         return output
+
+    def _frame(self, output: np.ndarray) -> None:
+        np.multiply(self._in_buf, self._window, out=self._windowed)
+        self._spectrum[:] = np.fft.rfft(self._windowed)
+        enhanced = self._runner.run().view(np.complex64).reshape(-1)
+        time_frame = np.fft.irfft(enhanced, n=self._win_len)
+        np.multiply(time_frame, self._window, out=self._windowed, casting="unsafe")
+
+        # At 50% overlap, only the second half contributes to the next hop.
+        hop = self._hop_size
+        np.add(self._overlap, self._windowed[:hop], out=output)
+        self._overlap[:] = self._windowed[hop:]
 
     def flush(self) -> np.ndarray:
         """Drain any remaining buffered audio by zero-padding to a full frame.
@@ -197,20 +172,8 @@ class StreamEnhancer:
         if self._in_len == 0:
             return np.zeros(0, dtype=np.float32)
 
-        remainder = self._in_len
-        sr_in = self._input_sr or self._model_sr
-
-        # Pad at model rate without changing the stream's input sample rate.
-        pad = np.zeros(self._win_len - remainder, dtype=np.float32)
-        out = self._process_model_chunk(pad)
+        self._in_buf[self._in_len :] = 0
+        out = np.empty(self._hop_size, dtype=np.float32)
+        self._frame(out)
         self._in_len = 0
-
-        # Trim to only the samples that came from real (non-padded) input.
-        # One hop's worth of real audio maps to one hop's worth of output.
-        real_out = min(self._hop_size, len(out))
-        trimmed = out[:real_out] if len(out) > 0 else out
-
-        if sr_in != self._model_sr:
-            trimmed = ensure_sample_rate(trimmed, self._model_sr, sr_in)
-
-        return trimmed.astype(np.float32)
+        return ensure_sample_rate(out, self._model_sr, self._input_sr or self._model_sr)
