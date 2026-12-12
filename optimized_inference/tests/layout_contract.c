@@ -63,11 +63,7 @@ static int conv_contract(void) {
         const float *b=i%2?bias:NULL;
         for (int tier=0;tier<2;++tier) {
             dpdf_axpy_fn axpy=dpdf_axpy_scalar;
-#ifdef DPDF_X86_DISPATCH
             if (tier==1) { if (!dpdf_has_avx2()) continue; axpy=dpdf_axpy_avx2; }
-#else
-            if (tier==1) continue;
-#endif
             ya[0]=12345;ya[ny+1]=-12345;
             conv_reference(x,w,b,expected,ci,hi,wi,co,ho,wo,kh,kw,sw,pw,group,tier);
             dpdf_conv(axpy,x,w,b,y,ci,hi,wi,co,ho,wo,kh,kw,1,sw,0,pw,group);
@@ -99,11 +95,7 @@ int main(void) {
         }
         for (int tier=0;tier<2;++tier) {
             dpdf_transpose_fn transpose=dpdf_transpose_scalar;
-#ifdef DPDF_X86_DISPATCH
             if (tier==1) { if (!dpdf_has_avx2()) continue; transpose=dpdf_transpose_avx2; }
-#else
-            if (tier==1) continue;
-#endif
             dest[0]=12345; dest[n+1]=-12345;
             transpose(x,y,rows,cols,0);
             CHECK(dest[0]==12345 && dest[n+1]==-12345);
@@ -112,7 +104,6 @@ int main(void) {
         }
         free(storage);free(dest);
       }
-#ifdef DPDF_X86_DISPATCH
     if (dpdf_has_avx2()) {
         float p[48*64],skip[48*64],a[48*64],b[48*64],scale[64],bias[64];
         for (int pattern=0;pattern<8;++pattern) {
@@ -129,9 +120,6 @@ int main(void) {
             }
         }
     }
-#else
-    (void)norm_reference;
-#endif
     puts("Transpose edges/NaN payloads and ordered-double SIMD normalization passed");
     return 0;
 }

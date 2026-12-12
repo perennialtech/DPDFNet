@@ -128,21 +128,13 @@ static void quantize_rows(const float *x,int8_t *out,int k,int m,float *scales,i
     else quantize_rows_k(x,out,k,m,scales,zp);
 }
 
-#ifndef DPDF_DISABLE_QAFFINE_ROW
-#ifdef DPDF_QASM64
 DPDF_SYSV void dpdf_qdot64_fixed_avx2(const int8_t *,const int8_t *,int32_t *);
 #if DPDF_MODEL_SIZE == 2
-#ifdef DPDF_QFUSED256
 DPDF_SYSV void dpdf_qaffine256_fused_avx2(const int8_t *,const int8_t *,const int32_t *,
         const float *,const float *,float *,float,int,int);
 #endif
-#else
-#endif
-#ifdef DPDF_QFUSED64
 DPDF_SYSV void dpdf_qaffine64_fused_avx2(const int8_t *,const int8_t *,const int32_t *,
         const float *,const float *,float *,float,int);
-#endif
-#endif
 /* Keep integer reduction separate from quantization/dequantization: inlining
  * their live temporaries caused GCC 12 to spill two accumulators every K step.
  * Short weight lifetimes let all eight accumulators stay in registers. The
@@ -189,31 +181,25 @@ static void qaffine_row(const dpdf_qmatrix *q,const float *x,const float *bias,f
     const int k=q->k,n=q->n;
 #if DPDF_MODEL_SIZE == 2
     quantize(x,activation,k,&activation_scale,&zp);
-#ifdef DPDF_QFUSED256
     if (k==256 && n==768) {
         dpdf_qaffine256_fused_avx2(activation,q->packed,q->sum,q->scale,bias,y,
                                  activation_scale,zp,12);
         return;
     }
-#endif
 #else
     if (k==64) quantize64(x,activation,&activation_scale,&zp);
     else quantize(x,activation,k,&activation_scale,&zp);
 #endif
-#ifdef DPDF_QFUSED64
     if (k==64 && n==192) {
         dpdf_qaffine64_fused_avx2(activation,q->packed,q->sum,q->scale,bias,y,
                                 activation_scale,zp);
         return;
     }
-#endif
     int c=0;
     for (;c+63<n;c+=64) {
         int32_t integer_sums[64];
-#ifdef DPDF_QASM64
         if (k==64) dpdf_qdot64_fixed_avx2(activation,q->packed+c*k,integer_sums);
         else
-#endif
             qdot64(activation,q->packed+c*k,k,integer_sums);
         __m256i sums[8];
         for (int t=0;t<8;++t) sums[t]=_mm256_loadu_si256((const __m256i *)(integer_sums+t*8));
@@ -238,7 +224,6 @@ static void qaffine_row(const dpdf_qmatrix *q,const float *x,const float *bias,f
         _mm256_storeu_ps(y+c,_mm256_fmadd_ps(_mm256_cvtepi32_ps(sum),scale,_mm256_loadu_ps(bias+c)));
     }
 }
-#endif
 
 /* Four rows and two independent 8-column tiles. Keeping the integer loop in
  * its own function leaves room for eight accumulators and shared weights;
@@ -264,21 +249,17 @@ static __attribute__((noinline)) void qdot4pair_generic(const int8_t *activation
     out[4]=b0;out[5]=b1;out[6]=b2;out[7]=b3;
 }
 
-#ifdef DPDF_QPAIR_FIXED
 DPDF_SYSV void dpdf_qdot4pair64_avx2(const int8_t *,const int8_t *,const int8_t *,__m256i *);
-#endif
 static __attribute__((noinline)) void qdot4pair(const int8_t *activation,
         const int8_t *packed0,const int8_t *packed1,int k,__m256i *out) {
-#ifdef DPDF_QPAIR_FIXED
     if (k==64) { dpdf_qdot4pair64_avx2(activation,packed0,packed1,out); return; }
-#endif
     qdot4pair_generic(activation,packed0,packed1,k,out);
 }
 
 /* Model 8 retains the faster original tiled reduction for AVX2-only CPUs.
  * The shared fused four-row kernel is selected there only for AVX-VNNI.
  * Model 2 keeps its validated fused path for both ISA variants. */
-#if defined(DPDF_QPAIR_FUSED64) && (DPDF_MODEL_SIZE == 2 || defined(DPDF_INT8_VNNI))
+#if DPDF_MODEL_SIZE == 2 || defined(DPDF_INT8_VNNI)
 #include "pair_fused_args.h"
 static inline __attribute__((always_inline)) void qpair_fused4(
         const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const int8_t *activation,
@@ -298,7 +279,7 @@ static void qaffine_batch_tiled(const dpdf_qmatrix *q,const float *x,const float
     int8_t activation[48*512]; float scales[48]; int zp[48];
     const int k=q->k,n=q->n;
     quantize_rows(x,activation,k,m,scales,zp);
-#if defined(DPDF_QPAIR_FUSED64) && (DPDF_MODEL_SIZE == 2 || defined(DPDF_INT8_VNNI))
+#if DPDF_MODEL_SIZE == 2 || defined(DPDF_INT8_VNNI)
     if (k==64) {
         for (int r=0;r<m;r+=4) for (int c=0;c<n;c+=16)
             qpair_fused4(q,q,activation+r*64,scales+r,zp+r,bias,bias,
@@ -406,12 +387,8 @@ static void qaffine_batch(const dpdf_qmatrix *q,const float *x,const float *bias
 }
 
 void DPDF_QAFFINE_IMPL(const dpdf_qmatrix *q,const float *x,const float *bias,float *y,int m) {
-#ifndef DPDF_DISABLE_QAFFINE_ROW
     if (m==1) qaffine_row(q,x,bias,y);
     else qaffine_batch(q,x,bias,y,m);
-#else
-    qaffine_batch(q,x,bias,y,m);
-#endif
 }
 
 /* The bidirectional intra-frequency GRU applies two matrices to exactly the
@@ -425,7 +402,7 @@ void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *
     int8_t activation[48*512]; float scales[48]; int zp[48];
     const int k=q0->k,n=q0->n;
     quantize_rows(x,activation,k,m,scales,zp);
-#if defined(DPDF_QPAIR_FUSED64) && (DPDF_MODEL_SIZE == 2 || defined(DPDF_INT8_VNNI))
+#if DPDF_MODEL_SIZE == 2 || defined(DPDF_INT8_VNNI)
     if (k==64) {
         for (int r=0;r<m;r+=4) for (int c=0;c<n;c+=8)
             qpair_fused4(q0,q1,activation+r*64,scales+r,zp+r,bias0,bias1,
@@ -460,9 +437,6 @@ void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *
  * software-pipelined: one direction's latency-bound gates and quantization
  * sit just before the other direction's throughput-bound projection. Every
  * direction keeps its exact operation sequence. */
-#if !defined(DPDF_QFUSED64) || defined(DPDF_DISABLE_QAFFINE_ROW)
-#error "The GRU recurrence needs the fused K64x192 row kernel (DPDF_QFUSED64)."
-#endif
 void DPDF_QRECUR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,
         const float *intra0,const float *intra1,const float *bias0,const float *bias1,
         int f,float *bi) {
