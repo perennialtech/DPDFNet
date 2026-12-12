@@ -7,27 +7,14 @@ import pyqtgraph as pg
 import sounddevice as sd
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 from dpdfnet_native import StreamEnhancer
+from dpdfnet_native.audio import fit_length
 from dpdfnet_native.models import find_native_library, supported_models
 
-# =======================
-# CONFIG (GLOBAL STYLE)
-# =======================
 MODEL_NAME = "dpdfnet8_48khz_hr"
 
 BUFFER_SECONDS = 5.0
 PLAYBACK_MIX = 0.0
 FRAME_MS_EMA_ALPHA = 0.02
-
-
-def align_signal_length(x: np.ndarray, target_len: int) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float32).reshape(-1)
-    if x.shape[0] == target_len:
-        return x
-    if x.shape[0] > target_len:
-        return x[:target_len]
-    out = np.zeros(target_len, dtype=np.float32)
-    out[: x.shape[0]] = x
-    return out
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -55,12 +42,10 @@ def main(argv: list[str] | None = None) -> None:
     db_min, db_max = -80.0, 0.0
     eps = 1e-10
 
-    spec_noisy = np.zeros((spec_n_fft // 2 + 1, spec_cols), dtype=np.float32)
-    spec_enh = np.zeros_like(spec_noisy)
-    db_spec_noisy = 20 * np.log10(spec_noisy + eps)
-    db_spec_enh = db_spec_noisy.copy()
-    spec_td_noisy = np.zeros(spec_n_fft, dtype=np.float32)
-    spec_td_enh = np.zeros(spec_n_fft, dtype=np.float32)
+    # Keep the two plots together so each timer tick needs one history shift.
+    bins = spec_n_fft // 2 + 1
+    history = np.zeros((2, spec_n_fft), dtype=np.float32)
+    db = np.full((2, bins, spec_cols), 20 * np.log10(eps), dtype=np.float32)
     spec_queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(maxsize=500)
 
     agc_enabled = True
@@ -74,10 +59,6 @@ def main(argv: list[str] | None = None) -> None:
 
     frame_ms_ema = float("nan")
 
-    def buffer_to_mag(buf: np.ndarray) -> np.ndarray:
-        frame = buf.astype(np.float32, copy=True) * spec_window
-        return np.abs(np.fft.rfft(frame)).astype(np.float32)
-
     def apply_output_agc(x: np.ndarray, frames: int) -> np.ndarray:
         nonlocal agc_gain
         x = np.asarray(x, dtype=np.float32)
@@ -85,50 +66,22 @@ def main(argv: list[str] | None = None) -> None:
             return np.clip(x, -1.0, 1.0)
         rms = float(np.sqrt(np.mean(x * x) + 1e-12))
         desired_gain = float(
-            np.clip(
-                agc_target_rms / max(rms, agc_rms_floor), agc_min_gain, agc_max_gain
-            )
+            np.clip(agc_target_rms / max(rms, agc_rms_floor), agc_min_gain, agc_max_gain)
         )
-        attack_samples = max(1.0, agc_attack_sec * sample_rate)
-        release_samples = max(1.0, agc_release_sec * sample_rate)
-        attack_coeff = float(np.exp(-frames / attack_samples))
-        release_coeff = float(np.exp(-frames / release_samples))
-        coeff = attack_coeff if desired_gain < agc_gain else release_coeff
+        seconds = agc_attack_sec if desired_gain < agc_gain else agc_release_sec
+        coeff = float(np.exp(-frames / max(1.0, seconds * sample_rate)))
         agc_gain = coeff * agc_gain + (1.0 - coeff) * desired_gain
         return np.clip(x * agc_gain, -1.0, 1.0)
 
-    def enhance_frame(noisy_frame: np.ndarray) -> np.ndarray:
-        nonlocal frame_ms_ema
-        t0 = time.perf_counter()
-        enhanced = enhancer.process(noisy_frame)
-        frame_ms = (time.perf_counter() - t0) * 1000.0
-        if np.isnan(frame_ms_ema):
-            frame_ms_ema = frame_ms
-        else:
-            frame_ms_ema = (
-                1.0 - FRAME_MS_EMA_ALPHA
-            ) * frame_ms_ema + FRAME_MS_EMA_ALPHA * frame_ms
-        return enhanced
-
-    def update_mix_label() -> None:
-        if mix_value_label is not None:
-            mix_value_label.setText(f"{playback_mix:.1f}")
-
-    def set_playback_mix(value: float) -> None:
-        nonlocal playback_mix
-        playback_mix = float(np.clip(value, 0.0, 1.0))
-        update_mix_label()
-
     def on_mix_slider_changed(value: int) -> None:
-        set_playback_mix(value / 10.0)
-
-    def update_agc_button_text() -> None:
-        agc_button.setText(f"AGC: {'ON' if agc_enabled else 'OFF'}")
+        nonlocal playback_mix
+        playback_mix = value / 10.0
+        mix_value_label.setText(f"{playback_mix:.1f}")
 
     def on_agc_button_toggled(checked: bool) -> None:
         nonlocal agc_enabled
-        agc_enabled = bool(checked)
-        update_agc_button_text()
+        agc_enabled = checked
+        agc_button.setText("AGC on" if checked else "AGC off")
 
     try:
         cmap = pg.colormap.get("magma")
@@ -136,75 +89,52 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         cmap_lut = None
 
-    app = QtWidgets.QApplication.instance()
-    if app is None:
-        app = QtWidgets.QApplication([])
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     win = QtWidgets.QWidget()
-    win.setWindowTitle(f"DPDFNet {args.model}: Real-Time CPU Enhancement")
+    win.setWindowTitle(f"DPDFNet {args.model}: real-time CPU enhancement")
     main_layout = QtWidgets.QVBoxLayout()
     win.setLayout(main_layout)
     glw = pg.GraphicsLayoutWidget()
     main_layout.addWidget(glw)
 
-    p1 = glw.addPlot(row=0, col=0)
-    p1.setTitle("Noisy")
-    p1.setLabel("left", "Frequency", units="Hz")
-    p1.setLabel("bottom", "Time", units="s")
-    img_noisy = pg.ImageItem()
-    p1.addItem(img_noisy)
-
-    glw.nextRow()
-    p2 = glw.addPlot(row=1, col=0)
-    p2.setTitle("Enhanced")
-    p2.setLabel("left", "Frequency", units="Hz")
-    p2.setLabel("bottom", "Time", units="s")
-    img_enh = pg.ImageItem()
-    p2.addItem(img_enh)
-
-    img_noisy.setImage(db_spec_noisy, autoLevels=False)
-    img_enh.setImage(db_spec_noisy, autoLevels=False)
-
-    freq_bins = spec_n_fft // 2 + 1
-    dx = buffer_seconds / spec_cols
-    dy = spec_max_freq / freq_bins
-    t_noisy = QtGui.QTransform()
-    t_noisy.scale(dx, dy)
-    img_noisy.setTransform(t_noisy)
-    t_enh = QtGui.QTransform()
-    t_enh.scale(dx, dy)
-    img_enh.setTransform(t_enh)
-    if cmap_lut is not None:
-        img_noisy.setLookupTable(cmap_lut)
-        img_enh.setLookupTable(cmap_lut)
-    img_noisy.setLevels((db_min, db_max))
-    img_enh.setLevels((db_min, db_max))
-    p1.setRange(xRange=(0, buffer_seconds), yRange=(0, spec_max_freq))
-    p2.setRange(xRange=(0, buffer_seconds), yRange=(0, spec_max_freq))
+    transform = QtGui.QTransform().scale(buffer_seconds / spec_cols, spec_max_freq / bins)
+    images = []
+    for row, title in enumerate(("Noisy", "Enhanced")):
+        plot = glw.addPlot(row=row, col=0, title=title)
+        plot.setLabel("left", "Frequency", units="Hz")
+        plot.setLabel("bottom", "Time", units="s")
+        image = pg.ImageItem()
+        plot.addItem(image)
+        image.setTransform(transform)
+        if cmap_lut is not None:
+            image.setLookupTable(cmap_lut)
+        image.setImage(db[row], autoLevels=False, levels=(db_min, db_max))
+        plot.setRange(xRange=(0, buffer_seconds), yRange=(0, spec_max_freq))
+        images.append(image)
 
     mix_layout = QtWidgets.QHBoxLayout()
     main_layout.addLayout(mix_layout)
-    mix_title = QtWidgets.QLabel("Playback Mix (Noisy -> Enhanced)")
+    mix_title = QtWidgets.QLabel("Playback mix (noisy to enhanced)")
     lbl_noisy = QtWidgets.QLabel("Noisy")
     lbl_enh = QtWidgets.QLabel("Enhanced")
 
-    mix_slider_local = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-    mix_slider_local.setRange(0, 10)  # 0.0 ... 1.0 in 0.1 steps
-    mix_slider_local.setSingleStep(1)
-    mix_slider_local.setPageStep(1)
-    mix_slider_local.setTickInterval(1)
-    mix_slider_local.setTickPosition(QtWidgets.QSlider.TicksBelow)
-    mix_slider_local.setValue(int(round(playback_mix * 10)))
+    mix_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+    mix_slider.setRange(0, 10)  # 0.0 ... 1.0 in 0.1 steps
+    mix_slider.setPageStep(1)
+    mix_slider.setTickInterval(1)
+    mix_slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
+    mix_slider.setValue(int(round(playback_mix * 10)))
 
     mix_value_label = QtWidgets.QLabel(f"{playback_mix:.1f}")
     mix_value_label.setAlignment(QtCore.Qt.AlignCenter)
     mix_value_label.setMinimumWidth(36)
     mix_layout.addWidget(mix_title)
     mix_layout.addWidget(lbl_noisy)
-    mix_layout.addWidget(mix_slider_local, 1)
+    mix_layout.addWidget(mix_slider, 1)
     mix_layout.addWidget(lbl_enh)
     mix_layout.addWidget(mix_value_label)
-    mix_slider_local.valueChanged.connect(on_mix_slider_changed)
+    mix_slider.valueChanged.connect(on_mix_slider_changed)
 
     agc_layout = QtWidgets.QHBoxLayout()
     main_layout.addLayout(agc_layout)
@@ -213,7 +143,7 @@ def main(argv: list[str] | None = None) -> None:
     agc_button.setCheckable(True)
     agc_button.setChecked(agc_enabled)
     agc_button.toggled.connect(on_agc_button_toggled)
-    update_agc_button_text()
+    on_agc_button_toggled(agc_enabled)
     agc_layout.addWidget(agc_title)
     agc_layout.addStretch(1)
     agc_layout.addWidget(agc_button)
@@ -229,54 +159,48 @@ def main(argv: list[str] | None = None) -> None:
     perf_layout.addWidget(perf_value_label)
 
     def audio_callback(indata, outdata, frames, time_info, status):
-        # Suppress sounddevice callback status spam (e.g., underflow/overflow).
-
-        noisy = align_signal_length(indata[:, 0], frames)
-        enhanced = align_signal_length(enhance_frame(noisy), frames)
+        nonlocal frame_ms_ema
+        noisy = fit_length(indata[:, 0], frames)
+        start = time.perf_counter()
+        enhanced = enhancer.process(noisy)
+        elapsed = (time.perf_counter() - start) * 1000.0
+        frame_ms_ema = (
+            elapsed
+            if np.isnan(frame_ms_ema)
+            else (1.0 - FRAME_MS_EMA_ALPHA) * frame_ms_ema + FRAME_MS_EMA_ALPHA * elapsed
+        )
+        enhanced = fit_length(enhanced, frames)
         mixed = (1.0 - playback_mix) * noisy + playback_mix * enhanced
         outdata[:, 0] = apply_output_agc(mixed, frames)
 
         # Only copy the small audio blocks here; plotting FFTs belong on the UI
         # thread so a slow display cannot delay playback.
         try:
-            spec_queue.put_nowait((noisy.copy(), enhanced.copy()))
+            spec_queue.put_nowait((noisy.copy(), enhanced))
         except queue.Full:
             pass
 
     def update_plot():
-        nonlocal spec_noisy, spec_enh, db_spec_noisy, db_spec_enh, frame_ms_ema
-        nonlocal spec_td_noisy, spec_td_enh
-        updated = False
-        try:
-            while True:
+        columns = []
+        while True:
+            try:
                 noisy, enhanced = spec_queue.get_nowait()
-                length = min(len(noisy), spec_n_fft)
-                spec_td_noisy = np.roll(spec_td_noisy, -length)
-                spec_td_enh = np.roll(spec_td_enh, -length)
-                spec_td_noisy[-length:] = noisy[-length:]
-                spec_td_enh[-length:] = enhanced[-length:]
-                noisy_mag = buffer_to_mag(spec_td_noisy)
-                enh_mag = buffer_to_mag(spec_td_enh)
-                spec_noisy = np.roll(spec_noisy, -1, axis=1)
-                spec_enh = np.roll(spec_enh, -1, axis=1)
-                db_spec_noisy = np.roll(db_spec_noisy, -1, axis=1)
-                db_spec_enh = np.roll(db_spec_enh, -1, axis=1)
-                spec_noisy[:, -1] = noisy_mag
-                spec_enh[:, -1] = enh_mag
-                db_spec_noisy[:, -1] = 20 * np.log10(noisy_mag + eps)
-                db_spec_enh[:, -1] = 20 * np.log10(enh_mag + eps)
-                updated = True
-        except queue.Empty:
-            pass
+            except queue.Empty:
+                break
+            n = min(noisy.size, spec_n_fft)
+            history[:, :-n] = history[:, n:]
+            history[0, -n:] = noisy[-n:]
+            history[1, -n:] = enhanced[-n:]
+            magnitude = np.abs(np.fft.rfft(history * spec_window)).astype(np.float32)
+            columns.append(20 * np.log10(magnitude + eps))
 
-        if updated:
-            img_noisy.setImage(db_spec_noisy, autoLevels=False)
-            img_enh.setImage(db_spec_enh, autoLevels=False)
-            img_noisy.setLevels((db_min, db_max))
-            img_enh.setLevels((db_min, db_max))
-        if np.isnan(frame_ms_ema):
-            perf_value_label.setText("-- ms/frame")
-        else:
+        if columns:
+            n = min(len(columns), spec_cols)
+            db[:, :, :-n] = db[:, :, n:]
+            db[:, :, -n:] = np.stack(columns[-n:], axis=-1)
+            for image, data in zip(images, db):
+                image.setImage(data, autoLevels=False, levels=(db_min, db_max))
+        if not np.isnan(frame_ms_ema):
             perf_value_label.setText(f"{frame_ms_ema:.3f} ms/frame")
 
     threads = "single-threaded" if args.single_thread else "two threads"
@@ -289,19 +213,19 @@ def main(argv: list[str] | None = None) -> None:
     timer.timeout.connect(update_plot)
     timer.start(30)
 
-    with sd.Stream(
-        samplerate=sample_rate,
-        blocksize=hop_size,
-        dtype="float32",
-        channels=1,
-        callback=audio_callback,
-    ):
-        win.show()
-        qt_app = QtWidgets.QApplication.instance()
-        if hasattr(qt_app, "exec"):
-            qt_app.exec()
-        else:
-            qt_app.exec_()
+    try:
+        with sd.Stream(
+            samplerate=sample_rate,
+            blocksize=hop_size,
+            dtype="float32",
+            channels=1,
+            callback=audio_callback,
+        ):
+            win.show()
+            app.exec()
+    finally:
+        timer.stop()
+        enhancer.close()
 
 
 if __name__ == "__main__":
