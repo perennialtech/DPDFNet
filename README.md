@@ -186,6 +186,10 @@ hf download Ceva-IP/DPDFNet \
   --local-dir model_zoo
 ```
 
+The waveform model `model.dpdfnet_8khz.DPDFNet8KHz` defaults to the layout
+of the published 8 kHz checkpoints. For older locally trained checkpoints
+with two downsampling stages, construct it with `legacy=True`.
+
 To export ONNX models from checkpoints, use the exporter that matches the sample-rate family.
 Set `--dprnn-num-blocks` to match the checkpoint variant; for 8 kHz and 48 kHz HR exports,
 this also determines the ONNX metadata profile. Each exporter checks its

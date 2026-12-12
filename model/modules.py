@@ -9,8 +9,12 @@ from scipy.signal import get_window
 from torch import nn, Tensor
 from functools import partial
 
-from utils import as_complex, as_real
-from init_norms import InitMagNorm, InitSpecNorm
+if __package__:
+    from .utils import as_complex, as_real
+    from .init_norms import InitMagNorm, InitSpecNorm
+else:
+    from utils import as_complex, as_real
+    from init_norms import InitMagNorm, InitSpecNorm
 
 
 class ResidualConvBlock(nn.Module):
@@ -311,7 +315,6 @@ class ConviSTFT(nn.Module):
         self.win_func = win_func
         self.win_len = win_len
         self.stride = win_inc
-        self.stride = win_inc
         self.dim = self.fft_len
         self.register_buffer('window', window)
         self.register_buffer('enframe', torch.eye(win_len)[:, None, :])
@@ -408,7 +411,6 @@ class Mask(nn.Module):
         super().__init__()
         self.erb_inv_fb: Tensor
         self.register_buffer("erb_inv_fb", erb_inv_fb)
-        self.clamp_tensor = torch.__version__ > "1.9.0" or torch.__version__ == "1.9.0"
         self.post_filter = post_filter
         self.eps = eps
 
@@ -434,15 +436,7 @@ class Mask(nn.Module):
         if atten_lim is not None:
             # dB to amplitude
             atten_lim = 10 ** (-atten_lim / 20)
-            # Greater equal (__ge__) not implemented for TorchVersion.
-            if self.clamp_tensor:
-                # Supported by torch >= 1.9
-                mask = mask.clamp(min=atten_lim.view(-1, 1, 1, 1))
-            else:
-                m_out = []
-                for i in range(atten_lim.shape[0]):
-                    m_out.append(mask[i].clamp_min(atten_lim[i].item()))
-                mask = torch.stack(m_out, dim=0)
+            mask = mask.clamp(min=atten_lim.view(-1, 1, 1, 1))
         mask = mask.matmul(self.erb_inv_fb)  # [B, 1, T, F]
         if not spec.is_complex():
             mask = mask.unsqueeze(4)
@@ -450,12 +444,14 @@ class Mask(nn.Module):
 
 
 class ErbNorm(nn.Module):
+    empirical = False
+
     def __init__(self, alpha: float, eps: float = 1e-12, stateful: bool = False,
                  dynamic_var: bool = False):
         super().__init__()
         self.alpha = alpha
         self.eps = eps
-        self.init_vals = [-60., -90.]
+        self.init_vals = InitMagNorm() if self.empirical else [-60., -90.]
         self.stateful = stateful
         self.dynamic_var = dynamic_var
         self.mu = None
@@ -467,8 +463,11 @@ class ErbNorm(nn.Module):
         B, T, num_feat = x.shape
 
         if self.mu is None or not self.training or not self.stateful:
-            step = (self.init_vals[1] - self.init_vals[0]) / (num_feat - 1)
-            mu = self.init_vals[0] + torch.arange(num_feat, device=x.device) * step
+            if self.empirical:
+                mu = self.init_vals.get_ampirical_mu_0(num_feat).to(x.device)
+            else:
+                step = (self.init_vals[1] - self.init_vals[0]) / (num_feat - 1)
+                mu = self.init_vals[0] + torch.arange(num_feat, device=x.device) * step
             mu = mu[None, :].expand(B, num_feat)
             var = torch.zeros_like(mu) + 40**2  # the init is like the DFN3 default value
         else:
@@ -493,38 +492,38 @@ class ErbNorm(nn.Module):
 
 
 class SpecNorm(nn.Module):
+    empirical = False
+
     def __init__(self, alpha: float, eps: float = 1e-12, stateful: bool = False):
         super().__init__()
         self.alpha = alpha
         self.eps = eps
         self.stateful = stateful
-        self.init_vals = [0.001, 0.0001]
+        self.init_vals = InitSpecNorm() if self.empirical else [0.001, 0.0001]
         self.s = None
 
     def forward(self, x: Tensor) -> Tensor:
         # x.shape: float32 [B, T, F, 2]
-        assert not torch.is_complex(x), f"input must be a float32, not complex. use 'as_real()'"
+        assert not torch.is_complex(x), "input must be a float32, not complex. use 'as_real()'"
         assert x.ndim == 4, f"input must have 4 dimensions: [B, T, F, 2], {x.ndim} where found."
 
         if self.s is None or not self.training or not self.stateful:
             B, T, num_feat, _ = x.shape
-            step = (self.init_vals[1] - self.init_vals[0]) / (num_feat - 1)
-            s = self.init_vals[0] + torch.arange(num_feat, device=x.device) * step
+            if self.empirical:
+                s = self.init_vals.get_ampirical_s_0(num_feat).to(x.device)
+            else:
+                step = (self.init_vals[1] - self.init_vals[0]) / (num_feat - 1)
+                s = self.init_vals[0] + torch.arange(num_feat, device=x.device) * step
             s = s[None, :].expand(B, num_feat)
         else:
             s = self.s
 
         x_abs = as_complex(x).abs()
-        x_r_norm = []
-        x_i_norm = []
-        # s = torch.mean(x_abs, dim=1)
+        normalized = []
         for t in range(x_abs.shape[1]):
             s = self.alpha * s + (1 - self.alpha) * x_abs[:, t]
-            x_r_norm.append(x[:, t, :, 0] / (s + self.eps).sqrt())
-            x_i_norm.append(x[:, t, :, 1] / (s + self.eps).sqrt())
-        x_r_norm = torch.stack(x_r_norm, dim=1)
-        x_i_norm = torch.stack(x_i_norm, dim=1)
-        x_norm = torch.stack([x_r_norm, x_i_norm], dim=-1)
+            normalized.append(x[:, t] / (s + self.eps).sqrt().unsqueeze(-1))
+        x_norm = torch.stack(normalized, dim=1)
 
         if self.s is None or not self.training or not self.stateful:
             self.s = None
@@ -533,87 +532,12 @@ class SpecNorm(nn.Module):
         return x_norm
 
 
-class MagNorm48(nn.Module):
-    def __init__(self, alpha: float, eps: float = 1e-12, stateful: bool = False,
-                 dynamic_var: bool = False):
-        super().__init__()
-        self.alpha = alpha
-        self.eps = eps
-        self.init_vals = InitMagNorm()
-        self.stateful = stateful
-        self.dynamic_var = dynamic_var
-        self.mu = None
-        self.var = None
-
-    def forward(self, x: Tensor) -> Tensor:
-        # x.shape: float32 [B, T, F]
-        assert x.ndim == 3, f"input must have 3 dimensions: [B, T, F], {x.ndim} where found."
-        B, T, num_feat = x.shape
-
-        if self.mu is None or not self.training or not self.stateful:
-            mu = self.init_vals.get_ampirical_mu_0(num_feat)
-            mu = mu[None, :].expand(B, num_feat)
-            var = torch.zeros_like(mu) + 40**2  # the init is like the DFN3 default value
-        else:
-            mu = self.mu
-            var = self.var
-
-        x_norm = []
-        for t in range(x.shape[1]):
-            mu = self.alpha * mu + (1 - self.alpha) * x[:, t]
-            if self.dynamic_var:
-                var = self.alpha * var + (1 - self.alpha) * ((x[:, t] - mu) ** 2)
-            x_norm.append((x[:, t] - mu) / (var.sqrt() + self.eps))
-        x_norm = torch.stack(x_norm, dim=1)
-
-        if self.mu is None or not self.training or not self.stateful:
-            self.mu = None
-            self.var = None
-        else:
-            self.mu = mu
-            self.var = var
-        return x_norm
+class MagNorm48(ErbNorm):
+    empirical = True
 
 
-class SpecNorm48(nn.Module):
-    def __init__(self, alpha: float, eps: float = 1e-12, stateful: bool = False):
-        super().__init__()
-        self.alpha = alpha
-        self.eps = eps
-        self.stateful = stateful
-        self.init_vals = InitSpecNorm()
-        self.s = None
-
-    def forward(self, x: Tensor) -> Tensor:
-        # x.shape: float32 [B, T, F, 2]
-        assert not torch.is_complex(x), f"input must be a float32, not complex. use 'as_real()'"
-        assert x.ndim == 4, f"input must have 4 dimensions: [B, T, F, 2], {x.ndim} where found."
-
-        if self.s is None or not self.training or not self.stateful:
-            B, T, num_feat, _ = x.shape
-            s = self.init_vals.get_ampirical_s_0(num_feat)
-            s = s[None, :].expand(B, num_feat)
-        else:
-            s = self.s
-
-        x_abs = as_complex(x).abs()
-        x_r_norm = []
-        x_i_norm = []
-        # s = torch.mean(x_abs, dim=1)
-        for t in range(x_abs.shape[1]):
-            s = self.alpha * s + (1 - self.alpha) * x_abs[:, t]
-            x_r_norm.append(x[:, t, :, 0] / (s + self.eps).sqrt())
-            x_i_norm.append(x[:, t, :, 1] / (s + self.eps).sqrt())
-        x_r_norm = torch.stack(x_r_norm, dim=1)
-        x_i_norm = torch.stack(x_i_norm, dim=1)
-        x_norm = torch.stack([x_r_norm, x_i_norm], dim=-1)
-
-        if self.s is None or not self.training or not self.stateful:
-            self.s = None
-        else:
-            self.s = s
-        return x_norm
-
+class SpecNorm48(SpecNorm):
+    empirical = True
 
 
 class Conv2DPointWiseAsLinear(nn.Module):
@@ -645,6 +569,8 @@ class Conv2DPointWiseAsLinear(nn.Module):
 
 
 class Conv2dNormAct(nn.Sequential):
+    buffered = False
+
     def __init__(
         self,
         in_ch: int,
@@ -663,50 +589,20 @@ class Conv2dNormAct(nn.Sequential):
 
         Expected input format: [B, C, T, F]
         """
-        lookahead = 0  # This needs to be handled on the input feature side
-        # Padding on time axis
-        kernel_size = (
-            (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
-        )
-        if fpad:
-            fpad_ = kernel_size[1] // 2 + dilation - 1
-        else:
-            fpad_ = 0
-        pad = (0, 0, kernel_size[0] - 1 - lookahead, lookahead)
+        kernel_size = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
         layers = []
-        if any(x > 0 for x in pad):
-            layers.append(nn.ConstantPad2d(pad, 0.0))
+        if kernel_size[0] > 1:
+            # A streaming buffer already supplies the history. Keep the module
+            # index of the convolution unchanged for checkpoint loading.
+            layers.append(nn.Identity() if self.buffered else nn.ConstantPad2d((0, 0, kernel_size[0]-1, 0), 0.0))
         groups = math.gcd(in_ch, out_ch) if separable else 1
-        if groups == 1:
-            separable = False
-        if max(kernel_size) == 1:
-            separable = False
-        if groups > 1 and not (in_ch == out_ch == groups):
-            layers.append(
-                GroupedConv2D(
-                    in_ch,
-                    out_ch,
-                    kernel_size=kernel_size,
-                    padding=(0, fpad_),
-                    stride=(1, fstride),  # Stride over time is always 1
-                    dilation=(1, dilation),  # Same for dilation
-                    groups=groups,
-                    bias=bias,
-                )
-            )
-        else:
-            layers.append(
-                nn.Conv2d(
-                    in_ch,
-                    out_ch,
-                    kernel_size=kernel_size,
-                    padding=(0, fpad_),
-                    stride=(1, fstride),  # Stride over time is always 1
-                    dilation=(1, dilation),  # Same for dilation
-                    groups=groups,
-                    bias=bias,
-                )
-            )
+        separable = groups > 1 and max(kernel_size) > 1
+        conv = GroupedConv2D if groups > 1 and not (in_ch == out_ch == groups) else nn.Conv2d
+        layers.append(conv(
+            in_ch, out_ch, kernel_size=kernel_size,
+            padding=(0, kernel_size[1] // 2 + dilation - 1 if fpad else 0),
+            stride=(1, fstride), dilation=(1, dilation), groups=groups, bias=bias,
+        ))
         if separable:
             if point_wise_type == 'cnn':
                 layers.append(nn.Conv2d(out_ch, out_ch, kernel_size=1, bias=False))
@@ -971,63 +867,6 @@ class GroupedConv2D(nn.Module):
             return self.convs[0](x)
 
 
-class SqueezedGRU(nn.Module):
-    input_size: Final[int]
-    hidden_size: Final[int]
-
-    def __init__(
-        self,
-        input_size: int,
-        hidden_size: int,
-        output_size: Optional[int] = None,
-        num_layers: int = 1,
-        linear_groups: int = 8,
-        batch_first: bool = True,
-        gru_skip_op: Optional[Callable[..., torch.nn.Module]] = None,
-        linear_act_layer: Callable[..., torch.nn.Module] = nn.Identity,
-        stateful: bool = False,
-    ):
-        super().__init__()
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        self.linear_in = nn.Sequential(
-            GroupedLinearEinsum(input_size, hidden_size, linear_groups), linear_act_layer()
-        )
-        self.stateful = stateful
-        self.states = None
-        self.gru = nn.GRU(hidden_size, hidden_size, num_layers=num_layers, batch_first=batch_first)
-        self.gru_skip = gru_skip_op() if gru_skip_op is not None else None
-        if output_size is not None:
-            self.linear_out = nn.Sequential(
-                GroupedLinearEinsum(hidden_size, output_size, linear_groups), linear_act_layer()
-            )
-        else:
-            self.linear_out = nn.Identity()
-
-    def forward(self, input: Tensor, h: Optional[Tensor] = None) -> Tuple[Tensor, Tensor]:
-        input = self.linear_in(input)
-        x, self.states = self._execute_rnn(input, self.gru, self.states)
-        if self.gru_skip is not None:
-            x = x + self.gru_skip(input)
-        x = self.linear_out(x)
-        return x, h
-
-    def _execute_rnn(self, x: Tensor, rnn_layer: nn.Module,
-                    rnn_states: Optional[Tensor] = None) -> [Tensor, Optional[Tensor]]:
-
-        if self.stateful and self.training and rnn_states is not None:
-            if x.shape[0] != rnn_states.shape[1]:
-                r = torch.randint(0, rnn_states.shape[1], (x.shape[0],))
-                rnn_states = rnn_states[:, r]
-        if self.stateful and self.training:
-            output, nxt_states = rnn_layer(x, rnn_states)
-            nxt_states = nxt_states.detach()
-        else:
-            output, _ = rnn_layer(x)
-            nxt_states = None
-        return output, nxt_states
-
-
 class SqueezedGRU_S(nn.Module):
     input_size: Final[int]
     hidden_size: Final[int]
@@ -1072,20 +911,31 @@ class SqueezedGRU_S(nn.Module):
             x = x + self.gru_skip(input)
         return x, h
 
-    def _execute_rnn(self, x: Tensor, rnn_layer: nn.Module,
-                    rnn_states: Optional[Tensor] = None) -> [Tensor, Optional[Tensor]]:
+    def _execute_rnn(self, x, rnn_layer, rnn_states=None):
+        if not self.stateful or not self.training:
+            return rnn_layer(x)[0], None
+        if rnn_states is not None and x.size(0) != rnn_states.size(1):
+            indices = torch.randint(0, rnn_states.size(1), (x.size(0),))
+            rnn_states = rnn_states[:, indices]
+        output, states = rnn_layer(x, rnn_states)
+        return output, states.detach()
 
-        if self.stateful and self.training and rnn_states is not None:
-            if x.shape[0] != rnn_states.shape[1]:
-                r = torch.randint(0, rnn_states.shape[1], (x.shape[0],))
-                rnn_states = rnn_states[:, r]
-        if self.stateful and self.training:
-            output, nxt_states = rnn_layer(x, rnn_states)
-            nxt_states = nxt_states.detach()
-        else:
-            output, _ = rnn_layer(x)
-            nxt_states = None
-        return output, nxt_states
+
+class SqueezedGRU(SqueezedGRU_S):
+    """Apply the skip connection before the output projection."""
+
+    def __init__(self, input_size, hidden_size, output_size=None, num_layers=1, linear_groups=8,
+                 batch_first=True, gru_skip_op=None, linear_act_layer=nn.Identity, stateful=False):
+        super().__init__(input_size, hidden_size, output_size, num_layers, linear_groups,
+                         batch_first, gru_skip_op, linear_act_layer, stateful=stateful)
+
+    def forward(self, input: Tensor, h: Optional[Tensor] = None) -> Tuple[Tensor, Tensor]:
+        input = self.linear_in(input)
+        x, self.states = self._execute_rnn(input, self.gru, self.states)
+        if self.gru_skip is not None:
+            x = x + self.gru_skip(input)
+        x = self.linear_out(x)
+        return x, h
 
 
 class GroupedGRULayer(nn.Module):

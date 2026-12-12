@@ -6,18 +6,16 @@ import numpy as np
 import torch
 from torch import nn
 
-from .dpdfnet import DPDFNet, correct_state_dict
+from .dpdfnet import DPDFNet, Streaming, correct_state_dict
 from .export_utils import (
-    check_single_file_onnx,
-    load_onnx_model,
-    save_single_file_onnx,
+    finalize_onnx,
     validate_onnx_runtime,
 )
 from .layers import convert_grouped_linear_to_einsum
 
 
 class DPDFNetOnnxWrapper(nn.Module):
-    def __init__(self, model: DPDFNet):
+    def __init__(self, model: Streaming):
         super().__init__()
         self.model = model
         self.register_buffer("wnorm", torch.tensor(float(model.wnorm), dtype=torch.float32))
@@ -30,46 +28,19 @@ class DPDFNetOnnxWrapper(nn.Module):
         return spec_e, state_out
 
 
-def simplify_onnx(path: Path) -> None:
-    try:
-        import onnxsim
-        model = load_onnx_model(path)
-        model_sim, ok = onnxsim.simplify(model)
-        if ok:
-            save_single_file_onnx(model_sim, path)
-            print("[INFO] Graph simplified with onnxsim.")
-        else:
-            print("[WARN] onnxsim simplification check failed; keeping original graph.")
-    except ImportError:
-        print("[INFO] onnxsim not installed; skipping simplification (pip install onnxsim).")
-
-
-def add_meta_data(filename: Path, meta_data: dict[str, Any]) -> None:
-    model = load_onnx_model(filename)
-    while len(model.metadata_props):
-        model.metadata_props.pop()
-
-    for key, value in meta_data.items():
-        meta = model.metadata_props.add()
-        meta.key = key
-        meta.value = str(value)
-
-    save_single_file_onnx(model, filename)
-
-
 def serialize_float_list(values: np.ndarray) -> str:
     return ",".join(format(float(v), ".9g") for v in values.reshape(-1))
 
 
-def build_meta_data(model: DPDFNet) -> dict[str, Any]:
+def build_meta_data(model: Streaming, profile="dpdfnet_16khz") -> dict[str, Any]:
     erb_norm_init = model.erb_norm.initial_state(dtype=torch.float32).cpu().numpy()
     spec_norm_init = model.spec_norm.initial_state(dtype=torch.float32).cpu().numpy()
 
     return {
         "model_type": "dpdfnet",
         "version": 1,
-        "profile": "dpdfnet_16khz",
-        "sample_rate": 16000,
+        "profile": profile,
+        "sample_rate": model.sample_rate,
         "n_fft": model.stft.n_fft,
         "hop_length": model.stft.hop,
         "window_length": model.stft.win_len,
@@ -88,36 +59,20 @@ def build_meta_data(model: DPDFNet) -> dict[str, Any]:
     }
 
 
-def build_model(args: argparse.Namespace) -> DPDFNet:
-    model = DPDFNet(
-        conv_kernel_inp=(3, 3),
-        conv_ch=64,
-        enc_gru_dim=256,
-        erb_dec_gru_dim=256,
-        df_dec_gru_dim=256,
-        enc_lin_groups=32,
-        lin_groups=16,
-        upsample_conv_type="subpixel",
-        group_linear_type="loop",
-        point_wise_type="cnn",
-        separable_first_conv=True,
-        dprnn_num_blocks=args.dprnn_num_blocks,
-    )
+def build_model(args, model_type=DPDFNet):
+    model = model_type(dprnn_num_blocks=args.dprnn_num_blocks)
     if args.checkpoint is not None:
         try:
-            state_dict = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+            checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         except Exception:
             checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-            state_dict = checkpoint["state_dict"]
-        stream_state_dict = correct_state_dict(state_dict)
-        model.load_state_dict(stream_state_dict, strict=True)
-    convert_grouped_linear_to_einsum(model)
-    model.eval()
-    return model
+        weights = checkpoint.get("state_dict", checkpoint)
+        model.load_state_dict(correct_state_dict(weights, per_bin=model.per_bin), strict=True)
+    return convert_grouped_linear_to_einsum(model).eval()
 
 
 def export_onnx(
-    model: DPDFNet,
+    model: Streaming,
     output_path: Path,
     opset: int,
     use_dynamic_axes: bool,
@@ -141,77 +96,41 @@ def export_onnx(
             "spec_e": {0: "batch", 1: "time"},
         }
 
-    if exporter == "legacy":
-        print("[INFO] Exporting with legacy torch.onnx exporter.")
-        torch.onnx.export(wrapper, (spec, state_in), dynamo=False, **export_kwargs)
-    elif exporter == "dynamo":
-        print("[INFO] Exporting with dynamo torch.onnx exporter.")
-        torch.onnx.export(wrapper, (spec, state_in), dynamo=True, **export_kwargs)
-    elif exporter == "auto":
-        try:
-            print("[INFO] Exporting with dynamo torch.onnx exporter.")
-            torch.onnx.export(wrapper, (spec, state_in), dynamo=True, **export_kwargs)
-        except Exception as dynamo_err:
-            print(f"[WARN] ONNX dynamo export failed: {dynamo_err}")
-            print("[INFO] Falling back to legacy torch.onnx.export path.")
-            torch.onnx.export(wrapper, (spec, state_in), dynamo=False, **export_kwargs)
-    else:
+    if exporter not in {"auto", "legacy", "dynamo"}:
         raise ValueError(f"Unknown exporter: {exporter}")
-
+    try:
+        torch.onnx.export(wrapper, (spec, state_in), dynamo=exporter != "legacy", **export_kwargs)
+    except Exception as error:
+        if exporter != "auto":
+            raise
+        print(f"Dynamo export failed ({error}). Retrying with the legacy exporter.")
+        torch.onnx.export(wrapper, (spec, state_in), dynamo=False, **export_kwargs)
     return wrapper
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Export streaming DPDFNet model to ONNX.")
-    parser.add_argument(
-        "--output",
-        type=Path,
-        required=True,
-        help="Output ONNX path.",
-    )
-    parser.add_argument(
-        "--checkpoint",
-        type=Path,
-        default=None,
-        help="Optional .pth checkpoint for DPDFNet weights.",
-    )
-    parser.add_argument(
-        "--opset",
-        type=int,
-        default=17,
-        help="ONNX opset version.",
-    )
+    parser = argparse.ArgumentParser(description="Export a streaming DPDFNet model to ONNX.")
+    parser.add_argument("--output", type=Path, required=True, help="Output ONNX path.")
+    parser.add_argument("--checkpoint", type=Path, help="Trusted PyTorch checkpoint.")
+    parser.add_argument("--opset", type=int, default=17, help="ONNX opset version.")
     parser.add_argument(
         "--exporter",
         choices=("legacy", "dynamo", "auto"),
         default="legacy",
-        help="PyTorch ONNX exporter to use. Legacy is the default for this streaming model.",
+        help="PyTorch exporter. Auto tries dynamo first.",
     )
-    parser.add_argument(
-        "--dynamic-axes",
-        action="store_true",
-        help="Export with dynamic batch/time axes for spec input/output.",
-    )
-    parser.add_argument(
-        "--dprnn-num-blocks",
-        type=int,
-        default=2,
-        help="Number of DPRNN blocks in encoder branches.",
-    )
-    parser.add_argument(
-        "--skip-validation",
-        action="store_true",
-        help="Skip ONNX checker and ONNX Runtime parity validation.",
-    )
+    parser.add_argument("--dynamic-axes", action="store_true", help="Use dynamic batch and time axes.")
+    parser.add_argument("--dprnn-num-blocks", type=int, default=2, help="DPRNN blocks per encoder branch.")
+    parser.add_argument("--skip-validation", action="store_true", help="Skip ONNX Runtime parity validation.")
     return parser.parse_args()
 
 
-def main() -> None:
+def main(model_type=DPDFNet, profile="dpdfnet_16khz") -> None:
     args = parse_args()
     output = args.output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    model = build_model(args)
+    model = build_model(args, model_type)
     wrapper = export_onnx(
         model,
         output,
@@ -219,13 +138,9 @@ def main() -> None:
         use_dynamic_axes=args.dynamic_axes,
         exporter=args.exporter,
     )
-    add_meta_data(output, build_meta_data(model))
-    simplify_onnx(output)
+    finalize_onnx(output, build_meta_data(model, profile.format(args.dprnn_num_blocks)))
     if not args.skip_validation:
-        check_single_file_onnx(output)
         validate_onnx_runtime(wrapper, model, output)
-    else:
-        check_single_file_onnx(output)
     print(f"[OK] Exported ONNX model to: {output}")
     print(f"[INFO] State vector size: {model.state_size()}")
     print(f"[INFO] Frequency bins: {model.freq_bins}")

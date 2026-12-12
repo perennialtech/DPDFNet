@@ -6,46 +6,29 @@ import onnx
 from onnx import external_data_helper
 
 
-def _external_data_sidecar(path: Path) -> Path:
-    return path.with_name(path.name + ".data")
+def finalize_onnx(path: Path, metadata: dict[str, Any]) -> None:
+    model = onnx.load(path)
+    onnx.helper.set_model_props(model, {key: str(value) for key, value in metadata.items()})
+    try:
+        import onnxsim
+    except ImportError:
+        print("Skipping optional graph simplification because onnxsim is unavailable.")
+    else:
+        simplified, ok = onnxsim.simplify(model)
+        if ok:
+            model = simplified
+        else:
+            print("ONNX simplification check failed. Keeping the original graph.")
 
-
-def model_uses_external_data(model: onnx.ModelProto) -> bool:
-    return any(
-        tensor.data_location == onnx.TensorProto.EXTERNAL or bool(tensor.external_data)
-        for tensor in model.graph.initializer
-    )
-
-
-def load_onnx_model(path: Path) -> onnx.ModelProto:
-    return onnx.load(str(path), load_external_data=True)
-
-
-def save_single_file_onnx(model: onnx.ModelProto, path: Path) -> None:
     external_data_helper.convert_model_from_external_data(model)
-    onnx.save_model(model, str(path), save_as_external_data=False)
-
-
-def remove_unused_external_data_sidecar(path: Path) -> None:
-    model = load_onnx_model(path)
-    if model_uses_external_data(model):
-        return
-
-    sidecar = _external_data_sidecar(path)
-    if sidecar.exists():
-        sidecar.unlink()
-        print(f"[INFO] Removed stale external data sidecar: {sidecar}")
-
-
-def check_single_file_onnx(path: Path) -> None:
-    model = load_onnx_model(path)
-    if model_uses_external_data(model):
-        raise RuntimeError(
-            f"Export still references external ONNX tensor data next to {path}. "
-            "This model should be small enough for a single .onnx file."
-        )
-    onnx.checker.check_model(model)
-    remove_unused_external_data_sidecar(path)
+    onnx.save_model(model, path, save_as_external_data=False)
+    # Check the actual file before removing a stale sidecar. Loading external
+    # data here would silently resolve a reference the check should reject.
+    saved = onnx.load(path, load_external_data=False)
+    if any(t.data_location == onnx.TensorProto.EXTERNAL or t.external_data for t in saved.graph.initializer):
+        raise RuntimeError(f"Export still references external ONNX data next to {path}")
+    onnx.checker.check_model(saved)
+    path.with_name(path.name + ".data").unlink(missing_ok=True)
 
 
 def validate_onnx_runtime(
