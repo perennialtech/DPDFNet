@@ -1,7 +1,6 @@
 #ifndef DPDF_DPRNN_H
 #define DPDF_DPRNN_H
 #include <stddef.h>
-#define DPDF_API /* Private implementation declarations. */
 #ifdef __cplusplus
 extern "C" {
 #endif

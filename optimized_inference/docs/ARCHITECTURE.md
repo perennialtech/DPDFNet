@@ -1,8 +1,8 @@
 # Architecture and maintenance
 
 The public runtime selects one of two fixed graph backends. Each backend is
-compiled from shared kernels, a model-specific graph, and its final assembly
-specializations. Backend symbols are isolated at compile time; neither graph
+compiled from shared kernels, the fixed graph at its configured depth and the
+assembly projections. Backend symbols are isolated at compile time; neither graph
 can accidentally bind to the other model's kernels.
 
 ## Numerical implementation
@@ -44,27 +44,16 @@ or change quantization rounding without new numerical and audio evidence.
 
 ## Worker-thread schedule
 
-The ERB (mask) and deep-filter (DF) branches of each graph are independent
-between the shared input preparation, the point where the encoders combine,
-and the final synthesis. Each graph is split into always-inline sections that
-take the arena as an argument:
+[graph.c](../src/models/graph.c) runs the ERB and deep-filter branches in
+parallel during encoding and decoding. Between those stages the caller
+combines their embeddings. The helper takes the shorter branch in each
+stage so the caller can start the longer one while the helper wakes up.
 
-```text
-prep → [erb_enc, erb_emb ‖ df_enc, df_emb] → combine → [erb_dec, mask ‖ df_dec] → finish
-```
-
-A context with a helper thread (the default) runs the DF sections on a second, private arena while the
-ERB sections use the main one. The bracketed regions run on two threads; the
-rest runs on the caller. The helper takes the shorter lane of each region
-(model 8: ERB encoder, DF decoder; model 2: DF encoder, DF decoder), so the
-caller's longer lane hides the helper's wake-up. Lanes run exactly the
-sections of the sequential order, which is why results are bit-identical.
-
-Between regions, `copy_spans` copies only the arena spans one lane reads from
-the other: the `lane_in_*` and `lane_out_*` tables beside `process_lanes`.
-Both lanes write state directly; their state regions are disjoint, so
-in-place state is safe. The single-threaded `dpdf_model_process` path still
-runs every section on one arena.
+Branch outputs live in named fields of the same workspace. Each branch writes
+only its own fields and caller-owned state slices. Sequential execution reuses
+the same scratch for both branches. Parallel execution gives the deep-filter
+branch its own scratch. The joins in `branches` complete before the caller
+reads either branch's results or reuses scratch.
 
 `common/worker.c` is the handoff. One task is posted per region; the caller
 claims it itself if the helper has not, so the result never depends on which
@@ -76,16 +65,10 @@ task, `dpdf_worker_begin` returns 0 for a while and `dpdf_model_process`
 takes the sequential path. Each hop depends only on its inputs, so the two
 paths may alternate; `full_contract` interleaves them.
 
-**Maintenance.** Arena offsets are graph-specific, so any edit to a graph's
-arena layout or section boundaries requires new span tables. Derive them
-mechanically: run each section on an arena poisoned with two different
-patterns to find which offsets it writes, track the last writer of each offset
-in graph order, and copy whatever the other lane reads. Then shrink the spans
-only as far as the lane test below still passes. `full_contract` runs every
-hop of the lane schedules on arenas refilled with NaN payloads, in place and
-out of place, against the sequential path, so a missing span fails that
-test. ThreadSanitizer checks the handoff protocol but cannot see accesses made
-inside the assembly kernels; that test is what covers the data.
+`full_contract` compares sequential, split-scratch and threaded execution
+after poisoning scratch with distinct NaNs before each hop. It checks
+in-place and out-of-place state. ThreadSanitizer covers the C handoff and
+shared workspace accesses but cannot see the assembly kernels.
 
 ## Source boundaries
 
@@ -95,14 +78,10 @@ inside the assembly kernels; that test is what covers the data.
   activation and normalization operations.
 - `common/dpdf_dprnn.c` manages the fixed DPRNN blocks; `extended_ops.c` manages
   dense/grouped/convolution storage and graph helpers.
-- `src/models/*/generated_model.c` contains explicit fixed graph operations,
-  weight offsets, state layout, and normalization seeds. These files belong to
-  the supplied model/weight hashes; they are not a general ONNX interpreter.
-  They are maintained here by hand; no generator is in this repository. A
-  regenerated graph must reapply the direct state writes, channel-major
-  pointwise convolutions and fused ReLUs. Because state is written as soon as
-  its last read is done, a mid-graph `-1` (not reachable with these fixed
-  shapes) would leave the state partly updated.
+- `src/models/graph.c` defines weight offsets, state layout, normalization
+  seeds and execution for both depths. The state offsets follow the streaming
+  ONNX layout. Each block keeps frequency-major output through the final
+  embedding projection. State writes follow the last read of each input slice.
 - `common/worker.c` implements the helper thread; `private/worker.h`
   documents its protocol.
 - `private/` holds kernel declarations and namespace mappings. These headers

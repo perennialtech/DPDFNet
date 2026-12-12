@@ -143,37 +143,48 @@ DPDF_SYSV void dpdf_qaffine64_fused_avx2(const int8_t *,const int8_t *,const int
  * K<=512 also keeps the full dot product safely within i32. */
 static __attribute__((noinline)) void qdot64(const int8_t *activation,
         const int8_t *packed,int k,int32_t *out) {
-    __m256i sum0=_mm256_setzero_si256(),sum1=sum0,sum2=sum0,sum3=sum0;
-    __m256i sum4=sum0,sum5=sum0,sum6=sum0,sum7=sum0;
+    __m256i sums[8]={0};
     for (int j=0;j<k;j+=4) {
         int32_t bytes; memcpy(&bytes,activation+j,4);
-        __m256i a=_mm256_set1_epi32(bytes),absolute=a;
-        const int8_t *base=packed+j*8;
-        __m256i w0=_mm256_loadu_si256((const __m256i *)(base));
-        sum0=DPDF_DOT4(sum0,absolute,w0);
-        __m256i w1=_mm256_loadu_si256((const __m256i *)(base+k*8));
-        sum1=DPDF_DOT4(sum1,absolute,w1);
-        __m256i w2=_mm256_loadu_si256((const __m256i *)(base+2*k*8));
-        sum2=DPDF_DOT4(sum2,absolute,w2);
-        __m256i w3=_mm256_loadu_si256((const __m256i *)(base+3*k*8));
-        sum3=DPDF_DOT4(sum3,absolute,w3);
-        __m256i w4=_mm256_loadu_si256((const __m256i *)(base+4*k*8));
-        sum4=DPDF_DOT4(sum4,absolute,w4);
-        __m256i w5=_mm256_loadu_si256((const __m256i *)(base+5*k*8));
-        sum5=DPDF_DOT4(sum5,absolute,w5);
-        __m256i w6=_mm256_loadu_si256((const __m256i *)(base+6*k*8));
-        sum6=DPDF_DOT4(sum6,absolute,w6);
-        __m256i w7=_mm256_loadu_si256((const __m256i *)(base+7*k*8));
-        sum7=DPDF_DOT4(sum7,absolute,w7);
+        __m256i a=_mm256_set1_epi32(bytes);
+        #pragma GCC unroll 8
+        for (int t=0;t<8;++t) {
+            __m256i w=_mm256_loadu_si256((const __m256i *)(packed+t*k*8+j*8));
+            sums[t]=DPDF_DOT4(sums[t],a,w);
+        }
     }
-    _mm256_storeu_si256((__m256i *)(out+0),sum0);
-    _mm256_storeu_si256((__m256i *)(out+8),sum1);
-    _mm256_storeu_si256((__m256i *)(out+16),sum2);
-    _mm256_storeu_si256((__m256i *)(out+24),sum3);
-    _mm256_storeu_si256((__m256i *)(out+32),sum4);
-    _mm256_storeu_si256((__m256i *)(out+40),sum5);
-    _mm256_storeu_si256((__m256i *)(out+48),sum6);
-    _mm256_storeu_si256((__m256i *)(out+56),sum7);
+    memcpy(out,sums,sizeof(sums));
+}
+
+static inline void project_row(const dpdf_qmatrix *q,const int8_t *activation,
+                               float activation_scale,int zp,const float *bias,float *y) {
+    const int k=q->k,n=q->n;
+    int c=0;
+    for (;c+63<n;c+=64) {
+        int32_t integer_sums[64];
+        if (k==64) dpdf_qdot64_fixed_avx2(activation,q->packed+c*k,integer_sums);
+        else qdot64(activation,q->packed+c*k,k,integer_sums);
+        for (int t=0;t<8;++t) {
+            __m256i dots=_mm256_loadu_si256((const __m256i *)(integer_sums+t*8));
+            int column=c+t*8;
+            __m256i correction=_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i *)(q->sum+column)),_mm256_set1_epi32(-zp));
+            __m256 sum=_mm256_cvtepi32_ps(_mm256_add_epi32(dots,correction));
+            __m256 scale=_mm256_mul_ps(_mm256_set1_ps(activation_scale),_mm256_loadu_ps(q->scale+column));
+            _mm256_storeu_ps(y+column,_mm256_fmadd_ps(sum,scale,_mm256_loadu_ps(bias+column)));
+        }
+    }
+    for (;c<n;c+=8) {
+        __m256i sum=_mm256_setzero_si256();
+        for (int j=0;j<k;j+=4) {
+            int32_t bytes; memcpy(&bytes,activation+j,4);
+            __m256i a=_mm256_set1_epi32(bytes);
+            __m256i w=_mm256_loadu_si256((const __m256i *)(q->packed+c*k+j*8));
+            sum=DPDF_DOT4(sum,a,w);
+        }
+        sum=_mm256_add_epi32(sum,_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i *)(q->sum+c)),_mm256_set1_epi32(-zp)));
+        __m256 scale=_mm256_mul_ps(_mm256_set1_ps(activation_scale),_mm256_loadu_ps(q->scale+c));
+        _mm256_storeu_ps(y+c,_mm256_fmadd_ps(_mm256_cvtepi32_ps(sum),scale,_mm256_loadu_ps(bias+c)));
+    }
 }
 
 static void qaffine_row(const dpdf_qmatrix *q,const float *x,const float *bias,float *y) {
@@ -195,34 +206,7 @@ static void qaffine_row(const dpdf_qmatrix *q,const float *x,const float *bias,f
                                 activation_scale,zp);
         return;
     }
-    int c=0;
-    for (;c+63<n;c+=64) {
-        int32_t integer_sums[64];
-        if (k==64) dpdf_qdot64_fixed_avx2(activation,q->packed+c*k,integer_sums);
-        else
-            qdot64(activation,q->packed+c*k,k,integer_sums);
-        __m256i sums[8];
-        for (int t=0;t<8;++t) sums[t]=_mm256_loadu_si256((const __m256i *)(integer_sums+t*8));
-        for (int t=0;t<8;++t) {
-            int column=c+t*8;
-            __m256i correction=_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i *)(q->sum+column)),_mm256_set1_epi32(-zp));
-            __m256 sum=_mm256_cvtepi32_ps(_mm256_add_epi32(sums[t],correction));
-            __m256 scale=_mm256_mul_ps(_mm256_set1_ps(activation_scale),_mm256_loadu_ps(q->scale+column));
-            _mm256_storeu_ps(y+column,_mm256_fmadd_ps(sum,scale,_mm256_loadu_ps(bias+column)));
-        }
-    }
-    for (;c<n;c+=8) {
-        __m256i sum=_mm256_setzero_si256();
-        for (int j=0;j<k;j+=4) {
-            int32_t bytes; memcpy(&bytes,activation+j,4);
-            __m256i a=_mm256_set1_epi32(bytes);
-            __m256i w=_mm256_loadu_si256((const __m256i *)(q->packed+c*k+j*8));
-            sum=DPDF_DOT4(sum,a,w);
-        }
-        sum=_mm256_add_epi32(sum,_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i *)(q->sum+c)),_mm256_set1_epi32(-zp)));
-        __m256 scale=_mm256_mul_ps(_mm256_set1_ps(activation_scale),_mm256_loadu_ps(q->scale+c));
-        _mm256_storeu_ps(y+c,_mm256_fmadd_ps(_mm256_cvtepi32_ps(sum),scale,_mm256_loadu_ps(bias+c)));
-    }
+    project_row(q,activation,activation_scale,zp,bias,y);
 }
 
 /* Four rows and two independent 8-column tiles. Keeping the integer loop in
@@ -329,61 +313,8 @@ static void qaffine_batch(const dpdf_qmatrix *q,const float *x,const float *bias
             _mm256_storeu_ps(y+(r+t)*n+c,result);
         }
     }
-    for (;r<m;++r) {
-      int c=0;
-      /* Recurrent GRU projections arrive here one row at a time. Walk K once
-       * for eight output vectors so each activation load/broadcast is reused.
-       * Each accumulator retains the original increasing-K sum order. */
-      for (;c+63<n;c+=64) {
-        __m256i sum0=_mm256_setzero_si256(),sum1=sum0,sum2=sum0,sum3=sum0;
-        __m256i sum4=sum0,sum5=sum0,sum6=sum0,sum7=sum0;
-        for (int j=0;j<k;j+=4) {
-            int32_t bytes; memcpy(&bytes,activation+r*k+j,4);
-            __m256i a=_mm256_set1_epi32(bytes);
-            __m256i absolute=a;
-            const int8_t *base=q->packed+(c/8)*k*8+j*8;
-            __m256i w0=_mm256_loadu_si256((const __m256i *)(base));
-            __m256i w1=_mm256_loadu_si256((const __m256i *)(base+k*8));
-            __m256i w2=_mm256_loadu_si256((const __m256i *)(base+2*k*8));
-            __m256i w3=_mm256_loadu_si256((const __m256i *)(base+3*k*8));
-            __m256i w4=_mm256_loadu_si256((const __m256i *)(base+4*k*8));
-            __m256i w5=_mm256_loadu_si256((const __m256i *)(base+5*k*8));
-            __m256i w6=_mm256_loadu_si256((const __m256i *)(base+6*k*8));
-            __m256i w7=_mm256_loadu_si256((const __m256i *)(base+7*k*8));
-            /* 2*254*63=32004: AVX2 never saturates, so VNNI is exact. */
-            sum0=DPDF_DOT4(sum0,absolute,w0);
-            sum1=DPDF_DOT4(sum1,absolute,w1);
-            sum2=DPDF_DOT4(sum2,absolute,w2);
-            sum3=DPDF_DOT4(sum3,absolute,w3);
-            sum4=DPDF_DOT4(sum4,absolute,w4);
-            sum5=DPDF_DOT4(sum5,absolute,w5);
-            sum6=DPDF_DOT4(sum6,absolute,w6);
-            sum7=DPDF_DOT4(sum7,absolute,w7);
-        }
-        __m256i sums[8]={sum0,sum1,sum2,sum3,sum4,sum5,sum6,sum7};
-        for (int t=0;t<8;++t) {
-            int column=c+t*8;
-            __m256i correction=_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i *)(q->sum+column)),_mm256_set1_epi32(-zp[r]));
-            __m256 sum=_mm256_cvtepi32_ps(_mm256_add_epi32(sums[t],correction));
-            __m256 scale=_mm256_mul_ps(_mm256_set1_ps(scales[r]),_mm256_loadu_ps(q->scale+column));
-            _mm256_storeu_ps(y+r*n+column,_mm256_fmadd_ps(sum,scale,_mm256_loadu_ps(bias+column)));
-        }
-      }
-      for (;c<n;c+=8) {
-        __m256i sum=_mm256_setzero_si256();
-        for (int j=0;j<k;j+=4) {
-            int32_t bytes; memcpy(&bytes,activation+r*k+j,4);
-            __m256i a=_mm256_set1_epi32(bytes);
-            __m256i w=_mm256_loadu_si256((const __m256i *)(q->packed+c*k+j*8));
-            sum=DPDF_DOT4(sum,a,w);
-        }
-        __m256i correction=_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i *)(q->sum+c)),_mm256_set1_epi32(-zp[r]));
-        sum=_mm256_add_epi32(sum,correction);
-        __m256 scale=_mm256_mul_ps(_mm256_set1_ps(scales[r]),_mm256_loadu_ps(q->scale+c));
-        __m256 result=_mm256_fmadd_ps(_mm256_cvtepi32_ps(sum),scale,_mm256_loadu_ps(bias+c));
-        _mm256_storeu_ps(y+r*n+c,result);
-      }
-    }
+    for (;r<m;++r)
+        project_row(q,activation+r*k,scales[r],zp[r],bias,y+r*n);
 }
 
 void DPDF_QAFFINE_IMPL(const dpdf_qmatrix *q,const float *x,const float *bias,float *y,int m) {

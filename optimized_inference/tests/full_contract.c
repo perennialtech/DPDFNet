@@ -120,8 +120,8 @@ int main(int argc,char **argv) {
     CHECK(argc==2);
     CHECK(worker_paths()==0);
     CHECK(worker_waits()==0);
-    size_t n=dpdf_model_weight_count();
-    size_t state_size=dpdf_model_state_size(); CHECK(state_size>0);
+    size_t n=WEIGHT_COUNT;
+    size_t state_size=STATE_COUNT; CHECK(state_size>0);
     float *weights=malloc(n*sizeof(float));
     float *a=malloc(state_size*sizeof(float)),*b=malloc(state_size*sizeof(float));
     float *next=malloc(state_size*sizeof(float));
@@ -160,8 +160,8 @@ int main(int argc,char **argv) {
         CHECK(!memcmp(y,z,sizeof(y)) && !memcmp(a,b,state_size*sizeof(float)));
         dpdf_model_destroy(fresh); dpdf_model_destroy(m);
         /* Two-lane schedules, inline and threaded, against the sequential
-         * graph. Every arena is scrambled before every hop, so each lane copy
-         * must be complete; state alternates in place and out of place. */
+         * graph. Every arena is scrambled before every hop, so stale scratch
+         * reads must be detected; state alternates in place and out of place. */
         CHECK(!dpdf_model_create(weights,n,DPDF_MODEL_WORKER));
         CHECK(!dpdf_model_create(weights,n,4u));
         dpdf_model *seq=dpdf_model_create(weights,n,0);
