@@ -67,28 +67,14 @@ foreach(size IN ITEMS 2 8)
     ${model_dir}/generated_model.c src/common/full_ops.c
     src/common/dpdf_dprnn.c src/common/avx2.c src/common/int8.c
     src/common/extended_ops.c src/common/worker.c
-    src/common/qdot64_fixed_avx2.S src/common/qdot4pair_fixed_avx2.S
-    src/common/qaffine4pair64_fused_avx2.S
-    src/common/qaffine64_fused_avx2.S)
-  target_include_directories(backend${size} PRIVATE include src src/private)
-  target_compile_definitions(backend${size} PRIVATE DPDF_MODEL_SIZE=${size}
-    DPDF_X86_DISPATCH DPDF_QASM64 DPDF_QFUSED64 DPDF_QPAIR_FIXED DPDF_QPAIR_FUSED64)
-  target_compile_options(backend${size} PRIVATE
-    -include "${CMAKE_CURRENT_SOURCE_DIR}/src/private/namespace${size}.h"
-    $<$<COMPILE_LANGUAGE:C>:-fvisibility=hidden>)
-  if(size EQUAL 2)
-    target_sources(backend2 PRIVATE ${model_dir}/qaffine256_fused_avx2.S)
-    target_compile_definitions(backend2 PRIVATE DPDF_QFUSED256)
-  endif()
+    src/common/projections.S)
+  target_include_directories(backend${size} PUBLIC include src src/private)
+  target_compile_definitions(backend${size} PUBLIC DPDF_MODEL_SIZE=${size})
+  target_compile_options(backend${size} PUBLIC -include "${CMAKE_CURRENT_SOURCE_DIR}/src/private/namespace.h"
+    PRIVATE $<$<COMPILE_LANGUAGE:C>:-fvisibility=hidden>)
   if(DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI)
-    target_compile_definitions(backend${size} PRIVATE DPDF_HAS_AVX_VNNI)
-    target_sources(backend${size} PRIVATE src/common/int8_vnni.c
-      src/common/qdot64_fixed_vnni.S src/common/qdot4pair_fixed_vnni.S
-      src/common/qaffine4pair64_fused_vnni.S
-      src/common/qaffine64_fused_vnni.S)
-    if(size EQUAL 2)
-      target_sources(backend2 PRIVATE ${model_dir}/qaffine256_fused_vnni.S)
-    endif()
+    target_compile_definitions(backend${size} PUBLIC DPDF_HAS_AVX_VNNI)
+    target_sources(backend${size} PRIVATE src/common/int8_vnni.c)
   endif()
   dpdf_compile(backend${size})
 endforeach()
@@ -134,81 +120,53 @@ foreach(pair IN ITEMS "dpdfnet_train;tools/train.c" "dpdfnet_benchmark;benchmark
 endforeach()
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(worker_contract tests/worker_contract.c)
-  target_link_libraries(worker_contract PRIVATE dpdfnet m)
-  dpdf_compile(worker_contract)
-  add_test(NAME worker_contract COMMAND worker_contract
-    "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet2_48khz_hr/weights.f32"
-    "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet8_48khz_hr/weights.f32")
-  add_executable(public_contract tests/public_contract.c)
-  target_link_libraries(public_contract PRIVATE dpdfnet m)
-  dpdf_compile(public_contract)
-  add_test(NAME public_contract COMMAND public_contract
-    "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet2_48khz_hr/weights.f32"
-    "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet8_48khz_hr/weights.f32")
+  foreach(test IN ITEMS worker_contract public_contract)
+    add_executable(${test} tests/${test}.c)
+    target_link_libraries(${test} PRIVATE dpdfnet m)
+    dpdf_compile(${test})
+    add_test(NAME ${test} COMMAND ${test}
+      "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet2_48khz_hr/weights.f32"
+      "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet8_48khz_hr/weights.f32")
+  endforeach()
+
+  function(model_contract size test variant)
+    set(target "model${size}_${test}${variant}")
+    add_executable(${target} tests/${test}.c)
+    target_link_libraries(${target} PRIVATE backend${size} ${DPDF_SYSTEM_LIBS})
+    target_compile_options(${target} PRIVATE -frounding-math)
+    if(DPDF_PGO_MODE STREQUAL "GENERATE" AND size EQUAL 8)
+      target_link_options(${target} PRIVATE -fprofile-generate=${DPDF_PROFILE_DIR})
+    endif()
+    if(variant OR test MATCHES "^(wide|pair_fused)_contract$")
+      target_compile_options(${target} PRIVATE -fno-tree-vectorize)
+      add_test(NAME ${target} COMMAND ${target})
+    else()
+      add_test(NAME ${target} COMMAND ${target}
+        "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet${size}_48khz_hr/weights.f32")
+    endif()
+    if(variant)
+      target_compile_definitions(${target} PRIVATE DPDF_TEST_AVX_VNNI)
+      set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    dpdf_compile(${target})
+  endfunction()
+
   foreach(size IN ITEMS 2 8)
     foreach(test IN ITEMS full_contract layout_contract generated_gru_contract
-        conv_helpers_contract int8_contract int8_dispatch_contract fused_contract pair_contract
-        pointwise_contract)
-      set(target "model${size}_${test}")
-      add_executable(${target} tests/${test}.c $<TARGET_OBJECTS:backend${size}>)
-      target_include_directories(${target} PRIVATE include src src/private)
-      target_compile_options(${target} PRIVATE
-        -include "${CMAKE_CURRENT_SOURCE_DIR}/src/private/namespace${size}.h" -frounding-math)
-      target_compile_definitions(${target} PRIVATE DPDF_X86_DISPATCH DPDF_CONV_PAIR)
-      if(DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI)
-        target_compile_definitions(${target} PRIVATE DPDF_HAS_AVX_VNNI)
-      endif()
-      target_link_libraries(${target} PRIVATE ${DPDF_SYSTEM_LIBS})
-      if(DPDF_PGO_MODE STREQUAL "GENERATE" AND size EQUAL 8)
-        target_link_options(${target} PRIVATE -fprofile-generate=${DPDF_PROFILE_DIR})
-      endif()
-      dpdf_compile(${target})
-      add_test(NAME ${target} COMMAND ${target} "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet${size}_48khz_hr/weights.f32")
+        conv_helpers_contract int8_contract int8_dispatch_contract pointwise_contract)
+      model_contract(${size} ${test} "")
     endforeach()
-  endforeach()
-  foreach(size IN ITEMS 2 8)
-    set(assembly_contracts pair_fused_contract)
+    set(assembly_contracts fused_contract pair_contract pair_fused_contract)
     if(size EQUAL 2)
       list(APPEND assembly_contracts wide_contract)
     endif()
     foreach(test IN LISTS assembly_contracts)
-      set(target "model${size}_${test}")
-      add_executable(${target} tests/${test}.c $<TARGET_OBJECTS:backend${size}>)
-      target_include_directories(${target} PRIVATE include src src/private)
-      target_compile_options(${target} PRIVATE
-        -include "${CMAKE_CURRENT_SOURCE_DIR}/src/private/namespace${size}.h" -frounding-math -fno-tree-vectorize)
-      target_link_libraries(${target} PRIVATE ${DPDF_SYSTEM_LIBS})
-      dpdf_compile(${target})
-      add_test(NAME ${target} COMMAND ${target})
+      model_contract(${size} ${test} "")
+      if(DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI)
+        model_contract(${size} ${test} "_vnni")
+      endif()
     endforeach()
   endforeach()
-  # Reuse the guarded scalar assembly oracles for each VNNI specialization.
-  if(DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI)
-    foreach(size IN ITEMS 2 8)
-      set(vnni_contracts fused_contract pair_contract pair_fused_contract)
-      if(size EQUAL 2)
-        list(APPEND vnni_contracts wide_contract)
-      endif()
-      foreach(test IN LISTS vnni_contracts)
-        set(target "model${size}_${test}_vnni")
-        add_executable(${target} tests/${test}.c $<TARGET_OBJECTS:backend${size}>)
-        target_include_directories(${target} PRIVATE include src src/private)
-        target_compile_options(${target} PRIVATE
-          -include "${CMAKE_CURRENT_SOURCE_DIR}/src/private/namespace${size}.h"
-          "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/src/private/int8_vnni_aliases.h\""
-          -frounding-math -fno-tree-vectorize)
-        target_compile_definitions(${target} PRIVATE DPDF_TEST_AVX_VNNI)
-        target_link_libraries(${target} PRIVATE ${DPDF_SYSTEM_LIBS})
-        if(DPDF_PGO_MODE STREQUAL "GENERATE" AND size EQUAL 8)
-          target_link_options(${target} PRIVATE -fprofile-generate=${DPDF_PROFILE_DIR})
-        endif()
-        dpdf_compile(${target})
-        add_test(NAME ${target} COMMAND ${target})
-        set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
-      endforeach()
-    endforeach()
-  endif()
   get_property(tests DIRECTORY PROPERTY TESTS)
   set_tests_properties(${tests} PROPERTIES TIMEOUT 120
     ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:handle_segv=0;UBSAN_OPTIONS=halt_on_error=1")

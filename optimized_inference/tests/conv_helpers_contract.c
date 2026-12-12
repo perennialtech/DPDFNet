@@ -42,12 +42,8 @@ static int transpose_check(int rows,int cols,int pattern,int avx,uint32_t *seed)
     for (int r=0;r<rows;++r) for (int c=0;c<cols;++c)
         expected[c*rows+r]=x[1+r*cols+c];
     for (size_t i=0;i<count;++i) expected[i]=expected[i]>0?expected[i]:0.0f;
-#ifdef DPDF_X86_DISPATCH
     if (avx) dpdf_transpose_avx2(x+1,y+1,rows,cols,1);
     else
-#else
-    (void)avx;
-#endif
     dpdf_transpose_scalar(x+1,y+1,rows,cols,1);
     int ok=!memcmp(before,x,(count+2)*sizeof(float)) &&
            !memcmp(expected,y+1,count*sizeof(float)) &&
@@ -57,7 +53,6 @@ static int transpose_check(int rows,int cols,int pattern,int avx,uint32_t *seed)
     return ok;
 }
 
-#ifdef DPDF_CONV_PAIR
 static int pair_check(int cig,int kh,int cog,int group,int width,int pattern,int avx,uint32_t *seed) {
     int ci=cig*group,co=cog*group,k=cig*kh;
     size_t input_count=(size_t)ci*kh*width,weight_count=(size_t)co*k;
@@ -93,11 +88,7 @@ static int pair_check(int cig,int kh,int cog,int group,int width,int pattern,int
         expected[oc*width+col]=sum;
     }
     dpdf_axpy_fn axpy=dpdf_axpy_scalar;
-#ifdef DPDF_X86_DISPATCH
     if (avx) axpy=dpdf_axpy_avx2;
-#else
-    (void)avx;
-#endif
     dpdf_conv(axpy,x+1,w+1,used_bias,y+1,ci,kh,width,co,1,width,kh,1,1,1,0,0,group);
     int ok=!memcmp(x,before,(input_count+2)*sizeof(float)) &&
            !memcmp(y+1,expected,output_count*sizeof(float)) &&
@@ -107,14 +98,11 @@ static int pair_check(int cig,int kh,int cog,int group,int width,int pattern,int
     free(x);free(before);free(w);free(bias);free(y);free(expected);
     return ok;
 }
-#endif
 
 int main(void) {
     uint32_t seed=0x7926184bu;
     int implementations=1,transpose_calls=0,pair_calls=0;
-#ifdef DPDF_X86_DISPATCH
     if (dpdf_has_avx2()) implementations=2;
-#endif
     const int dimensions[]={1,7,8,9,15,16,17,31,32,33,40,48,64,80,96,160,480};
     const int dimension_count=(int)(sizeof(dimensions)/sizeof(dimensions[0]));
     for (int avx=0;avx<implementations;++avx)
@@ -123,7 +111,6 @@ int main(void) {
                 if (!transpose_check(dimensions[r],dimensions[c],pattern,avx,&seed)) return 1;
                 ++transpose_calls;
             }
-#ifdef DPDF_CONV_PAIR
     const int widths[]={7,8,9,15,16,17,31,32,33,63,64,65,96,97};
     const int inputs[]={1,3,32},heights[]={1,3,5},outputs[]={1,2,3,5};
     for (int avx=0;avx<implementations;++avx)
@@ -134,7 +121,6 @@ int main(void) {
                         if (!pair_check(inputs[input],heights[height],outputs[output],group,widths[width],pattern,avx,&seed)) return 1;
                         ++pair_calls;
                     }
-#endif
     printf("{\"passed\":true,\"transpose_calls\":%d,\"pair_calls\":%d,\"implementations\":%d}\n",
            transpose_calls,pair_calls,implementations);
     return 0;

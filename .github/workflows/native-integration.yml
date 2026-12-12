@@ -43,8 +43,6 @@ jobs:
       - name: Fit ThreadSanitizer's address layout
         if: matrix.tsan
         run: sudo sysctl vm.mmap_rnd_bits=28
-      - name: Check generated VNNI assembly
-        run: python3 tools/generate_vnni.py --check
       - name: Verify both model weights
         run: sha256sum -c models/SHA256SUMS
       - name: Build recommended PGO release and run contracts
@@ -86,8 +84,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check generated VNNI assembly
-        run: python3 tools/generate_vnni.py --check
       - name: Verify both model weights
         run: sha256sum -c models/SHA256SUMS
       - name: Build recommended PGO release and run contracts

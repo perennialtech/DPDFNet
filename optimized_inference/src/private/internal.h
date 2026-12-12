@@ -2,7 +2,6 @@
 #define DPDF_INTERNAL_H
 #include "dpdf_dprnn.h"
 #include <stdint.h>
-#ifdef DPDF_X86_DISPATCH
 void dpdf_transpose_avx2(const float *,float *,int,int,int);
 typedef struct dpdf_qmatrix dpdf_qmatrix;
 dpdf_qmatrix *dpdf_qcreate(const float *, int, int);
@@ -19,5 +18,4 @@ void dpdf_qaffine_cm(const dpdf_qmatrix *, const float *const *, int, int,
                      const float *, float *, int);
 void dpdf_gates_avx2(const float *, const float *, const float *, float *, int);
 void dpdf_norm_residual_avx2(float *,const float *,const float *,const float *,const float *,float,int);
-#endif
 #endif

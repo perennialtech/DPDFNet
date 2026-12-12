@@ -19,7 +19,6 @@ void dpdf_axpy_scalar(float *y, const float *x, float a, int n) {
 void dpdf_conv(dpdf_axpy_fn axpy, const float *x, const float *w, const float *bias,
                float *y, int ci, int hi, int wi, int co, int ho, int wo,
                int kh, int kw, int sh, int sw, int ph, int pw, int group) {
-#ifdef DPDF_X86_DISPATCH
     if (axpy==dpdf_axpy_avx2 && dpdf_conv_row_pair_avx2(x,w,bias,y,ci,hi,wi,co,ho,wo,
                                                     kh,kw,sh,sw,ph,pw,group)) return;
     if (axpy==dpdf_axpy_avx2 && sw>1 &&
@@ -27,7 +26,6 @@ void dpdf_conv(dpdf_axpy_fn axpy, const float *x, const float *w, const float *b
                                    kh,kw,sh,sw,ph,pw,group)) return;
     if (axpy==dpdf_axpy_avx2 && dpdf_conv_row_avx2(x,w,bias,y,ci,hi,wi,co,ho,wo,
                                                kh,kw,sh,sw,ph,pw,group)) return;
-#endif
     int cig=ci/group, cog=co/group;
     for (int oc=0; oc<co; ++oc) {
         float *out=y+oc*ho*wo;
@@ -70,11 +68,9 @@ static void dpdf_generated_gru256_scalar(const float *a,const float *b,
 
 void dpdf_generated_gru256_fused(const float *a,const float *b,
                                const float *old,float *out) {
-#ifdef DPDF_X86_DISPATCH
     if (dpdf_has_avx2()) {
         dpdf_generated_gru256_exact_avx2(a,b,old,out);
         return;
     }
-#endif
     dpdf_generated_gru256_scalar(a,b,old,out);
 }

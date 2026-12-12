@@ -155,13 +155,9 @@ query. The audio callback performs no feature detection or allocation. Only
 four private function pointers per quantized matrix (8,032 bytes for model 2 and
 11,104 bytes for model 8 on x86-64). The public ABI is unchanged.
 
-The generated VNNI assembly keeps the addressing, floating-point instruction
-order, and ABI of the AVX2 assembly. Regenerate it after editing those sources:
-
-```sh
-python3 tools/generate_vnni.py
-python3 tools/generate_vnni.py --check
-```
+[projections.S](../src/common/projections.S) assembles both instruction
+variants from the same kernels, sharing addressing, floating-point instruction
+order and ABI.
 
 The W7A8 activation range is 0–254 and the weight range is -63–63. Therefore,
 the AVX2 intermediate signed 16-bit pair sums cannot saturate
