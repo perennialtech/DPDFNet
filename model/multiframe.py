@@ -146,15 +146,9 @@ def df_real(spec: Tensor, coefs: Tensor) -> Tensor:
     Returns:
         spec (real-valued Tensor): Filtered Spectrogram of shape [B, C, T, F, 2]
     """
-    b, c, _, t, f, _ = spec.shape
-    out = torch.empty((b, c, t, f, 2), dtype=spec.dtype, device=spec.device)
-    # real
-    out[..., 0] = (spec[..., 0] * coefs[..., 0]).sum(dim=2)
-    out[..., 0] -= (spec[..., 1] * coefs[..., 1]).sum(dim=2)
-    # imag
-    out[..., 1] = (spec[..., 0] * coefs[..., 1]).sum(dim=2)
-    out[..., 1] += (spec[..., 1] * coefs[..., 0]).sum(dim=2)
-    return out
+    real = (spec[..., 0] * coefs[..., 0]).sum(dim=2) - (spec[..., 1] * coefs[..., 1]).sum(dim=2)
+    imag = (spec[..., 0] * coefs[..., 1]).sum(dim=2) + (spec[..., 1] * coefs[..., 0]).sum(dim=2)
+    return torch.stack([real, imag], dim=-1)
 
 
 class DF(MultiFrameModule):

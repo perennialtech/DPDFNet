@@ -6,27 +6,25 @@ from torch import Tensor
 from typing import Optional, Tuple
 
 
+if __package__:
+    from . import multiframe
+else:
+    import multiframe
+
+
+apply_df = multiframe.df
+apply_df_real = multiframe.df_real
+
 def get_activation(activation: str):
-    if activation == 'relu':
-        return torch.nn.ReLU()
-    elif activation == 'prelu':
-        return torch.nn.PReLU()
-    elif activation == 'tanh':
-        return torch.nn.Tanh()
-    elif activation == 'elu':
-        return torch.nn.ELU()
-    elif activation == 'sigmoid':
-        return torch.nn.Sigmoid()
-    elif activation == 'gelu':
-        return torch.nn.GELU()
-    elif activation == 'leaky_relu':
-        return torch.nn.LeakyReLU()
-    elif activation == 'swish':
-        return torch.nn.SiLU()
-    elif activation == 'identity':
-        return torch.nn.Identity()
-    else:
-        raise NotImplementedError()
+    nn = torch.nn
+    choices = {
+        "relu": nn.ReLU, "prelu": nn.PReLU, "tanh": nn.Tanh, "elu": nn.ELU,
+        "sigmoid": nn.Sigmoid, "gelu": nn.GELU, "leaky_relu": nn.LeakyReLU,
+        "swish": nn.SiLU, "identity": nn.Identity,
+    }
+    if activation not in choices:
+        raise NotImplementedError(activation)
+    return choices[activation]()
 
 
 def layer_norm(x):
@@ -114,40 +112,6 @@ class angle(Function):
         (x,) = ctx.saved_tensors
         grad_inv = grad / (x.real.square() + x.imag.square()).clamp_min_(1e-10)
         return torch.view_as_complex(torch.stack((-x.imag * grad_inv, x.real * grad_inv), dim=-1))
-
-
-def apply_df(spec: Tensor, coefs: Tensor) -> Tensor:
-    """Deep filter implementation using `torch.einsum`. Requires unfolded spectrogram.
-
-    Args:
-        spec (complex Tensor): Spectrogram of shape [B, C, T, F, N]
-        coefs (complex Tensor): Coefficients of shape [B, C, N, T, F]
-
-    Returns:
-        spec (complex Tensor): Spectrogram of shape [B, C, T, F]
-    """
-    return torch.einsum("...tfn,...ntf->...tf", spec, coefs)
-
-
-def apply_df_real(spec: Tensor, coefs: Tensor) -> Tensor:
-    """Deep filter implementation for real valued input Tensors. Requires unfolded spectrograms.
-
-    Args:
-        spec (real-valued Tensor): Spectrogram of shape [B, C, N, T, F, 2].
-        coefs (real-valued Tensor): Coefficients of shape [B, C, N, T, F, 2].
-
-    Returns:
-        spec (real-valued Tensor): Filtered Spectrogram of shape [B, C, T, F, 2]
-    """
-    b, c, _, t, f, _ = spec.shape
-    out = torch.empty((b, c, t, f, 2), dtype=spec.dtype, device=spec.device)
-    # real
-    out[..., 0] = (spec[..., 0] * coefs[..., 0]).sum(dim=2)
-    out[..., 0] -= (spec[..., 1] * coefs[..., 1]).sum(dim=2)
-    # imag
-    out[..., 1] = (spec[..., 0] * coefs[..., 1]).sum(dim=2)
-    out[..., 1] += (spec[..., 1] * coefs[..., 0]).sum(dim=2)
-    return out
 
 
 def vorbis_window(window_len: int) -> Tensor:
