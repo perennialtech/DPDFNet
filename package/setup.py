@@ -14,7 +14,6 @@ nothing: the package then finds the library in ``optimized_inference/build``.
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -29,33 +28,8 @@ from setuptools.dist import Distribution
 
 HERE = Path(__file__).resolve().parent
 NATIVE_SOURCE = HERE.parent / "optimized_inference"
-MODELS = ("dpdfnet2_48khz_hr", "dpdfnet8_48khz_hr")
-LIBRARY = "libdpdfnet.dll" if os.name == "nt" else "libdpdfnet.so"
-
-
-def _check_weights(library: Path) -> None:
-    """Refuse a library (such as a stale prebuilt one) that rejects these weights."""
-
-    class Info(ctypes.Structure):
-        _fields_ = [
-            ("abi_version", ctypes.c_uint32),
-            ("name", ctypes.c_char_p),
-            ("weights_sha256", ctypes.c_char_p),
-            ("sample_rate", ctypes.c_uint32),
-            ("hop_samples", ctypes.c_uint32),
-            ("spectrum_floats", ctypes.c_size_t),
-            ("state_floats", ctypes.c_size_t),
-            ("weight_floats", ctypes.c_size_t),
-        ]
-
-    lib = ctypes.CDLL(str(library))
-    lib.dpdfnet_get_model_info.argtypes = [ctypes.c_int]
-    lib.dpdfnet_get_model_info.restype = ctypes.POINTER(Info)
-    for model in MODELS:
-        info = lib.dpdfnet_get_model_info(int(model[7]))
-        digest = hashlib.sha256((NATIVE_SOURCE / "models" / model / "weights.f32").read_bytes()).hexdigest()
-        if not info or info.contents.weights_sha256.decode("ascii") != digest:
-            raise SystemExit(f"{library} does not accept this checkout's {model} weights; rebuild it.")
+sys.path.insert(0, str(HERE / "src"))
+from dpdfnet_native.models import LIBRARY_NAME, MODEL_REGISTRY, checked_weights
 
 
 class build_py_with_native(build_py):
@@ -71,20 +45,22 @@ class build_py_with_native(build_py):
                 "pip install ./package, pip wheel ./package or python -m build --wheel package."
             )
         library = self._native_library()
-        _check_weights(library)
+        lib = ctypes.CDLL(str(library))
         target = Path(self.build_lib) / "dpdfnet_native" / "_native"
         target.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(library, target / LIBRARY)
-        for model in MODELS:
-            shutil.copy2(NATIVE_SOURCE / "models" / model / "weights.f32", target / f"{model}.f32")
+        shutil.copy2(library, target / LIBRARY_NAME)
+        for model in MODEL_REGISTRY.values():
+            weights = NATIVE_SOURCE / "models" / model.name / "weights.f32"
+            _, data = checked_weights(lib, model.native_id, weights)
+            (target / f"{model.name}.f32").write_bytes(data)
 
     def _native_library(self) -> Path:
         prebuilt = os.environ.get("DPDFNET_NATIVE_BUILD_DIR")
         if prebuilt:
             # Use an absolute path: build frontends may run this from package/.
-            library = Path(prebuilt).expanduser().resolve() / LIBRARY
+            library = Path(prebuilt).expanduser().resolve() / LIBRARY_NAME
             if not library.is_file():
-                raise SystemExit(f"DPDFNET_NATIVE_BUILD_DIR has no {LIBRARY}: {library}")
+                raise SystemExit(f"DPDFNET_NATIVE_BUILD_DIR has no {LIBRARY_NAME}: {library}")
             return library
         build_dir = Path(self.get_finalized_command("build").build_temp).resolve() / "native"
         subprocess.run(
@@ -98,7 +74,7 @@ class build_py_with_native(build_py):
             ],
             check=True,
         )
-        return build_dir / LIBRARY
+        return build_dir / LIBRARY_NAME
 
 
 class no_sdist(sdist):

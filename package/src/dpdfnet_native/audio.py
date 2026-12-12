@@ -30,9 +30,7 @@ def ensure_sample_rate(audio: np.ndarray, sample_rate: int, target_sample_rate: 
 
 def fit_length(audio: np.ndarray, target_len: int) -> np.ndarray:
     x = np.asarray(audio, dtype=np.float32).reshape(-1)
-    if x.shape[0] == target_len:
-        return x
-    if x.shape[0] > target_len:
+    if x.size >= target_len:
         return x[:target_len]
     out = np.zeros(target_len, dtype=np.float32)
     out[: x.shape[0]] = x
@@ -115,16 +113,15 @@ def preprocess_waveform(waveform: np.ndarray, cfg: StftConfig) -> np.ndarray:
         center=True,
         pad_mode="reflect",
     )
-    spec = spec.T.astype(np.complex64, copy=False)
-    spec_ri = np.stack([spec.real, spec.imag], axis=-1).astype(np.float32, copy=False)
-    return spec_ri[None, ...]
+    frames = np.ascontiguousarray(spec.T, dtype=np.complex64)
+    return frames.view(np.float32).reshape(1, *frames.shape, 2)
 
 
 def postprocess_spec(spec_e: np.ndarray, cfg: StftConfig) -> np.ndarray:
     import librosa
 
-    spec_c = np.asarray(spec_e[0], dtype=np.float32)
-    spec = (spec_c[..., 0] + 1j * spec_c[..., 1]).T.astype(np.complex64, copy=False)
+    frames = np.ascontiguousarray(spec_e[0], dtype=np.float32)
+    spec = frames.view(np.complex64).squeeze(-1).T
 
     waveform_e = librosa.istft(
         spec,

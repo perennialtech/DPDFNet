@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Callable
 
 import numpy as np
 
 from . import native_backend
-from .models import DEFAULT_MODEL, available_model_entries
+from .models import DEFAULT_MODEL, available_model_entries as available_models
 
 
-def available_models() -> List[Dict[str, Any]]:
-    return available_model_entries()
+__all__ = ["available_models", "enhance", "enhance_file"]
 
 
 def enhance(
@@ -18,9 +17,9 @@ def enhance(
     sample_rate: int,
     *,
     model: str = DEFAULT_MODEL,
-    attn_limit_db: Optional[float] = None,
+    attn_limit_db: float | None = None,
     single_thread: bool = False,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> np.ndarray:
     with native_backend.NativeFrameRunner(model, single_thread=single_thread) as runner:
         return _enhance_with_runner(
@@ -37,8 +36,8 @@ def _enhance_with_runner(
     sample_rate: int,
     *,
     runner,
-    attn_limit_db: Optional[float] = None,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
+    attn_limit_db: float | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> np.ndarray:
     """Offline enhancement of one recording on an existing frame runner.
 
@@ -54,7 +53,7 @@ def _enhance_with_runner(
         to_mono,
     )
 
-    waveform = to_mono(np.asarray(audio, dtype=np.float32))
+    waveform = to_mono(audio)
     sr_in = int(sample_rate)
     model_sr = runner.sample_rate
 
@@ -81,39 +80,7 @@ def _enhance_with_runner(
     spec_e = apply_attn_limit(spec_r, spec_e, attn_limit_db)
     enhanced_model_sr = postprocess_spec(spec_e, cfg)
     enhanced = ensure_sample_rate(enhanced_model_sr, model_sr, sr_in)
-    return fit_length(enhanced, waveform.shape[0]).astype(np.float32, copy=False)
-
-
-def _enhance_file_with_runner(
-    input_path: Union[str, Path],
-    output_path: Union[str, Path],
-    *,
-    runner,
-    attn_limit_db: Optional[float] = None,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
-) -> Path:
-    """Like `enhance_file()` but reuses an existing frame runner."""
-    import soundfile as sf
-
-    from .audio import pcm16_safe
-
-    in_path = Path(input_path).expanduser().resolve()
-    if not in_path.is_file():
-        raise FileNotFoundError(f"Input file not found: {in_path}")
-
-    audio, sr = _read_audio(in_path)
-    enhanced = _enhance_with_runner(
-        audio=audio,
-        sample_rate=int(sr),
-        runner=runner,
-        attn_limit_db=attn_limit_db,
-        progress_callback=progress_callback,
-    )
-
-    out_path = Path(output_path).expanduser().resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_path), pcm16_safe(enhanced), int(sr), subtype="PCM_16")
-    return out_path
+    return fit_length(enhanced, waveform.shape[0])
 
 
 # Extensions handled natively by soundfile (libsndfile)
@@ -129,15 +96,15 @@ def _read_audio(path: Path) -> tuple[np.ndarray, int]:
     suffix = path.suffix.lower()
     if suffix in _SF_EXTENSIONS:
         import soundfile as sf
-        audio, sr = sf.read(str(path), always_2d=False)
-        return np.asarray(audio, dtype=np.float32), int(sr)
+
+        return sf.read(path, dtype="float32")
     if suffix in _PYDUB_EXTENSIONS:
         try:
             from pydub import AudioSegment
         except ImportError:
             raise ImportError(
                 f"Reading {suffix!r} files requires the 'pydub' package and ffmpeg.\n"
-                f"Install them with:  pip install 'dpdfnet[mp3]'\n"
+                f"Install them with:  pip install 'dpdfnet-native[mp3]'\n"
                 f"and ensure ffmpeg is available on your PATH."
             ) from None
         seg = AudioSegment.from_file(str(path))
@@ -149,43 +116,48 @@ def _read_audio(path: Path) -> tuple[np.ndarray, int]:
         return samples, sr
     supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
     raise ValueError(
-        f"Unsupported audio format {suffix!r} for file: {path}\n"
-        f"Supported extensions: {supported}"
+        f"Unsupported audio format {suffix!r} for file: {path}\nSupported extensions: {supported}"
     )
 
 
 def enhance_file(
-    input_path: Union[str, Path],
-    output_path: Optional[Union[str, Path]] = None,
+    input_path: str | Path,
+    output_path: str | Path | None = None,
     *,
     model: str = DEFAULT_MODEL,
-    attn_limit_db: Optional[float] = None,
+    attn_limit_db: float | None = None,
     single_thread: bool = False,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> Path:
-    import soundfile as sf
-
-    from .audio import pcm16_safe
-
-    in_path = Path(input_path).expanduser().resolve()
-    if not in_path.is_file():
-        raise FileNotFoundError(f"Input file not found: {in_path}")
-
-    audio, sr = _read_audio(in_path)
-    enhanced = enhance(
-        audio=audio,
-        sample_rate=int(sr),
+    return _enhance_file_with_runner(
+        input_path,
+        output_path,
         model=model,
-        attn_limit_db=attn_limit_db,
         single_thread=single_thread,
+        attn_limit_db=attn_limit_db,
         progress_callback=progress_callback,
     )
 
-    if output_path is None:
-        out_path = in_path.with_name(f"{in_path.stem}_enhanced.wav")
-    else:
-        out_path = Path(output_path).expanduser().resolve()
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_path), pcm16_safe(enhanced), int(sr), subtype="PCM_16")
-    return out_path
+def _enhance_file_with_runner(input_path, output_path, *, runner=None, **options) -> Path:
+    """Directory workers reuse one runner. A single file owns its runner via enhance()."""
+    import soundfile as sf
+    from .audio import pcm16_safe
+
+    source = Path(input_path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"Input file not found: {source}")
+
+    audio, sr = _read_audio(source)
+    if runner is None:
+        enhanced = enhance(audio=audio, sample_rate=sr, **options)
+    else:
+        enhanced = _enhance_with_runner(audio=audio, sample_rate=sr, runner=runner, **options)
+    target = (
+        source.with_name(f"{source.stem}_enhanced.wav")
+        if output_path is None
+        else Path(output_path).expanduser().resolve()
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(target, pcm16_safe(enhanced), sr, subtype="PCM_16")
+    return target
