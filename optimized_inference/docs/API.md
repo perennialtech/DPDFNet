@@ -73,8 +73,8 @@ the call returns after both branches finish.
 
 - **Cost.** On two free physical cores a hop took 24–45% less wall time in
   our tests, for 10–65% more total CPU time; see [performance](PERFORMANCE.md). On
-  Linux, model 8 owns 977,600 more heap bytes than a single-threaded context,
-  model 2 879,296; on Windows each is 64 bytes more.
+  Linux, each model owns 246,016 more heap bytes than a single-threaded context.
+  On Windows the difference is 64 bytes larger.
 - **Cores.** On Linux the helper inherits the creating thread's CPU affinity,
   scheduling policy and priority when the context is created. On Windows it
   takes the creating thread's priority and the process's affinity mask, and

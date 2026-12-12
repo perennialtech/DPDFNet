@@ -62,9 +62,8 @@ if(DPDF_ENABLE_AVX_VNNI)
   cmake_pop_check_state()
 endif()
 foreach(size IN ITEMS 2 8)
-  set(model_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/models/dpdfnet${size}_48khz_hr")
   add_library(backend${size} OBJECT src/model_backend.c
-    ${model_dir}/generated_model.c src/common/full_ops.c
+    src/models/graph.c src/common/full_ops.c
     src/common/dpdf_dprnn.c src/common/avx2.c src/common/int8.c
     src/common/extended_ops.c src/common/worker.c
     src/common/projections.S)

@@ -12,27 +12,37 @@ extern "C" {
  * No allocation during process.
  */
 typedef struct dpdf_model dpdf_model;
-DPDF_API const char *dpdf_model_weights_sha256(void);
-DPDF_API size_t dpdf_model_weight_count(void);
-DPDF_API size_t dpdf_model_arena_bytes(void);
-DPDF_API size_t dpdf_model_state_size(void);
-/* Initialize/reset exactly dpdf_model_state_size() floats. */
-DPDF_API int dpdf_model_init_state(float *state);
-/* Creation flags. LANES runs the DF branch's sections on a private arena in
+#if DPDF_MODEL_SIZE == 2
+#define BACKEND_FUNCTION dpdfnet_backend2
+#define MODEL_NAME "dpdfnet2_48khz_hr"
+#define WEIGHT_HASH "cb7248b8fccbff7b32f254ec2ed0061e604514b2ccd98d997cd081a876424e7b"
+#define WEIGHT_COUNT 2582444
+#define STATE_COUNT 56436
+#elif DPDF_MODEL_SIZE == 8
+#define BACKEND_FUNCTION dpdfnet_backend8
+#define MODEL_NAME "dpdfnet8_48khz_hr"
+#define WEIGHT_HASH "5a5bb67a8619090c54dc2793536fe813fe38123b236d445f3433aafe3075529d"
+#define WEIGHT_COUNT 3633068
+#define STATE_COUNT 90228
+#else
+#error Unsupported model size.
+#endif
+/* Initialize/reset exactly STATE_COUNT floats. */
+int dpdf_model_init_state(float *state);
+/* Creation flags. LANES gives the DF branch private scratch in
  * a two-lane schedule; WORKER (which requires LANES) gives that lane its own
  * thread. LANES alone runs both lanes on the calling thread. */
 #define DPDF_MODEL_LANES 1u
 #define DPDF_MODEL_WORKER 2u
-DPDF_API dpdf_model *dpdf_model_create(const float *weights, size_t count, unsigned flags);
-DPDF_API size_t dpdf_model_owned_bytes(const dpdf_model *);
-DPDF_API void dpdf_model_destroy(dpdf_model *model);
-DPDF_API int dpdf_model_process(dpdf_model *model, const float *spec, const float *state_in,
+dpdf_model *dpdf_model_create(const float *weights, size_t count, unsigned flags);
+size_t dpdf_model_owned_bytes(const dpdf_model *);
+void dpdf_model_destroy(dpdf_model *model);
+int dpdf_model_process(dpdf_model *model, const float *spec, const float *state_in,
                                  float *spec_out, float *state_out);
-/* Test support: fill the arenas with distinct NaN payloads, so a result that
- * depends on a previous hop's arena contents (or a missing lane copy) shows. */
-DPDF_API void dpdf_model_scramble(dpdf_model *model, uint32_t seed);
+/* Test support: poison scratch with distinct NaNs to catch reads before writes. */
+void dpdf_model_scramble(dpdf_model *model, uint32_t seed);
 /* Test support: a worker context runs its next hops sequentially. */
-DPDF_API void dpdf_model_pause(dpdf_model *model, int hops);
+void dpdf_model_pause(dpdf_model *model, int hops);
 #ifdef __cplusplus
 }
 #endif

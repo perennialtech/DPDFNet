@@ -128,10 +128,10 @@ separate caller overhead from machine/session effects. Mean ± SD improves the
 description of variability; it does not establish an optimization gain.
 
 For the current fixed-W7A8-only implementation, `dpdfnet_owned_bytes()`
-reports **4,863,612 bytes** (model 2) and **6,303,036 bytes** (model 8),
-including the 16-byte public API wrapper, a second arena for the helper
-thread and its handle. Single-threaded contexts report **3,984,316** and
-**5,325,436 bytes**. These exact owned-allocation counts
+reports **3,834,585 bytes** (model 2) and **5,077,401 bytes** (model 8),
+including the 16-byte public API wrapper, private scratch for the helper
+thread and its handle. Single-threaded contexts report **3,588,569** and
+**4,831,385 bytes**. These exact owned-allocation counts
 were checked against both bundled weight files on an x86-64 release build;
 they are **not** the historical RSS measurements in the table above. Caller
 state requires another 225,744 or 360,912 bytes, plus spectral/audio buffers

@@ -94,8 +94,8 @@ Spectrum, state and PCM regression passes on 65 files per model.
 | Folder | Purpose |
 | --- | --- |
 | `include/` | Public C API |
-| `src/common/` | Shared matrix, DPRNN, graph and assembly helpers |
-| `src/models/` | Final fixed graphs and model-specific assembly |
+| `src/common/` | Shared matrix, DPRNN, convolution and assembly kernels |
+| `src/models/` | Fixed 48 kHz graph and weight layouts |
 | `src/private/` | Internal declarations and symbol isolation |
 | `models/` | Both weight files and SHA-256 manifests |
 | `examples/` | C spectrum processing and optional Python/WAV adapter |
